@@ -14,7 +14,39 @@ final class BoneInferenceServiceTests: XCTestCase {
         XCTAssertNil(service.provider(ident: "FutureProvider"))
     }
 
-    func testModelListUsesInjectedTransportAndMergesDiscovery() async throws {
+    /// 遍历展开继承后的所有渠道，验证列表只包含本次响应，无发现地址的渠道不发送请求。
+    func testEveryBundledProviderUsesOnlyItsUpstreamList() async throws {
+        // 复用同一份渠道配置，逐项隔离请求，避免误用上一渠道的结果。
+        let catalog = try BoneInferenceProviderCatalog.bundled()
+        for entry in catalog.providers {
+            // 同时覆盖通用 data 结构和 Google 的 models 结构，不接触真实账号。
+            let transport = ServiceModelTransport(
+                body: #"{"data":[{"id":"upstream-only"}],"models":[{"name":"models/upstream-only"}]}"#
+            )
+            let service = BoneInferenceService(catalog: catalog, transport: transport)
+            // 兼容渠道没有默认地址，提供独立测试基址以触发正常发现。
+            let configuration = BoneInferenceProviderConfiguration(
+                kind: entry.providerKind, apiKey: "fixture",
+                baseURL: entry.defaultBaseURL ?? URL(string: "https://gateway.example.invalid/v1")!,
+                authenticationMode: entry.authenticationMode, userAgent: "BoneAgentKit-tests"
+            )
+            // 请求和结果都需符合该渠道的发现约束，不能只校验返回的 ID。
+            let list = try await service.modelList(forProvider: entry.ident, configuration: configuration)
+            let request = await transport.request
+            if entry.ident == "VolcengineCodingPlan" {
+                XCTAssertNil(request, entry.ident)
+                XCTAssertEqual(list.discoveryOutcome, .notRequested, entry.ident)
+                XCTAssertTrue(list.models.isEmpty, entry.ident)
+            } else {
+                XCTAssertEqual(request?.cachePolicy, .reloadIgnoringLocalCacheData, entry.ident)
+                XCTAssertEqual(list.discoveryOutcome, .succeeded, entry.ident)
+                XCTAssertEqual(list.models.map(\.id), ["upstream-only"], entry.ident)
+            }
+        }
+    }
+
+    /// 即使服务商有内置型号，也只采用本次请求的数据，禁止读取本机 HTTP 缓存。
+    func testModelListUsesOnlyUncachedUpstreamResponse() async throws {
         let transport = ServiceModelTransport(
             body: #"{"data":[{"id":"gpt-future"}]}"#
         )
@@ -33,13 +65,14 @@ final class BoneInferenceServiceTests: XCTestCase {
             configuration: configuration
         )
 
-        XCTAssertEqual(list.models.map(\.id), ["gpt-4.1-mini", "gpt-image-1", "gpt-future"])
+        XCTAssertEqual(list.models.map(\.id), ["gpt-future"])
         XCTAssertEqual(list.discoveryOutcome, .succeeded)
-        let url = await transport.requestURL
-        XCTAssertEqual(url, URL(string: "https://api.openai.com/v1/models"))
+        let request = await transport.request
+        XCTAssertEqual(request?.url, URL(string: "https://api.openai.com/v1/models"))
+        XCTAssertEqual(request?.cachePolicy, .reloadIgnoringLocalCacheData)
     }
 
-    func testModelListFallsBackWhenTransportFails() async throws {
+    func testModelListIsEmptyWhenTransportFails() async throws {
         let transport = ServiceModelTransport(status: 500, body: #"{"error":"boom"}"#)
         let service = BoneInferenceService(
             catalog: try .bundled(),
@@ -56,7 +89,7 @@ final class BoneInferenceServiceTests: XCTestCase {
             configuration: configuration
         )
 
-        XCTAssertEqual(list.models.map(\.id), ["gpt-4.1-mini", "gpt-image-1"])
+        XCTAssertTrue(list.models.isEmpty)
         XCTAssertEqual(list.discoveryOutcome, .transportFailure(.httpStatus(500)))
     }
 
@@ -157,7 +190,8 @@ final class BoneInferenceServiceTests: XCTestCase {
 }
 
 private actor ServiceModelTransport: BoneInferenceHTTPTransport {
-    private(set) var requestURL: URL?
+    /// 记录传入的发现请求，以便同时检查地址与缓存策略。
+    private(set) var request: URLRequest?
     private let status: Int
     private let body: Data
 
@@ -182,7 +216,7 @@ private actor ServiceModelTransport: BoneInferenceHTTPTransport {
     }
 
     private func record(_ request: URLRequest) -> BoneInferenceHTTPResponse {
-        requestURL = request.url
+        self.request = request
         return BoneInferenceHTTPResponse(statusCode: status, data: body)
     }
 }

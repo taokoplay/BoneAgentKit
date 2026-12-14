@@ -30,6 +30,7 @@ struct LabToolPlanTests {
 
     @Test func readyConfigurationRemovesNetworkBlockersWithoutChangingSelection() {
         var settings = DemoLiveChatSettings()
+        settings.modelID = "fixture-model"
         settings.webAllowedHosts = "example.com\ndeveloper.apple.com"
         var search = settings.search; search.braveEnabled = true; settings.search = search
         let plan = DemoLabToolPlan(groups: [.webFetch, .webSearch])
@@ -41,10 +42,11 @@ struct LabToolPlanTests {
 
     @Test func pendingMaterialsRequireTheirMatchingInputRules() {
         let plan = DemoLabToolPlan(groups: [.calculator])
-        let requirements = plan.requirements(settings: .init(), hasModelKey: true, hasSearchKey: false,
+        var settings = DemoLiveChatSettings()
+        settings.modelID = "fixture-model"
+        let requirements = plan.requirements(settings: settings, hasModelKey: true, hasSearchKey: false,
                                              pendingTexts: 1, pendingImages: 1)
         #expect(requirements.map(\.kind) == [.resources, .vision])
-        var settings = DemoLiveChatSettings()
         settings.visionPolicy = .customLinear; settings.visionTokenBase = 100; settings.visionTokensPerMegapixel = 100
         settings.bindVisionToCurrentModel()
         let ready = DemoLabToolPlan(groups: [.resources])

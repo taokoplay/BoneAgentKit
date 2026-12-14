@@ -151,7 +151,7 @@ struct LiveModelSettingsView: View {
                     .frame(minHeight: 44)
                     .accessibilityLabel("模型 ID")
                     .accessibilityIdentifier("modelIDField")
-                Button(draft.provider.usesAccountModelList ? "从账号模型列表选择" : "从 SDK 目录选择", systemImage: "list.bullet") {
+                Button("从账号模型列表选择", systemImage: "list.bullet") {
                     focusedField = nil
                     showsModels = true
                 }

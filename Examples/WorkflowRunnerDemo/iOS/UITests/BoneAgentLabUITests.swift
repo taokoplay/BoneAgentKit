@@ -1,5 +1,29 @@
 import XCTest
 
+extension XCUIApplication {
+    /// 输入离线测试凭据，从模拟上游返回的列表选中型号，留在模型设置页。
+    @MainActor func selectFixtureModel(apiKey: String = "ui-test-key") {
+        // 先填写凭据，模拟需要账号授权的渠道。
+        let key = secureTextFields["apiKeyField"]
+        XCTAssertTrue(key.waitForExistence(timeout: 10))
+        key.tap()
+        key.typeText(apiKey)
+        buttons["dismissSettingsKeyboard"].tap()
+        buttons["chooseSDKModel"].tap()
+        // 确认点选的是发现结果，并校验返回设置页后 ID 已写入草稿。
+        let row = buttons["sdkModel_ui-discovered-model"]
+        XCTAssertTrue(row.waitForExistence(timeout: 10))
+        row.tap()
+        XCTAssertEqual(textFields["modelIDField"].value as? String, "ui-discovered-model")
+    }
+
+    /// 保存已选型号和测试凭据，等待设置页关闭。
+    @MainActor func saveFixtureConnection() {
+        buttons["saveModelSettings"].tap()
+        XCTAssertTrue(navigationBars["模型设置"].waitForNonExistence(timeout: 10))
+    }
+}
+
 final class BoneAgentLabUITests: XCTestCase {
     override func setUpWithError() throws { continueAfterFailure = false; executionTimeAllowance = 150 }
 
@@ -37,7 +61,8 @@ final class BoneAgentLabUITests: XCTestCase {
         XCTAssertTrue(reply.waitForExistence(timeout: 15))
         XCTAssertEqual(reply.label, "UI 测试回复（未联网）")
         XCTAssertTrue(app.staticTexts["1 次推理 · 0 次工具调用"].exists)
-        XCTAssertTrue(reply.isHittable)
+        // 消息进入辅助功能树时，键盘上方的列表可能仍在滚动到最新回复。
+        XCTAssertTrue(reply.wait(for: \.isHittable, toEqual: true, timeout: 5))
         XCTAssertTrue(input.isEnabled)
         app.buttons["收起键盘"].tap()
         XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5))
@@ -81,24 +106,25 @@ final class BoneAgentLabUITests: XCTestCase {
     }
 
     @MainActor
-    func testSDKProviderAndLocalModelSelection() throws {
+    func testSDKProviderWithoutKeyHasNoModels() throws {
         let app = XCUIApplication()
         app.launchArguments = ["--live-chat-ui-test"]
         app.launch()
         app.buttons["modelSettings"].tap()
         app.buttons["sharedModelSettings"].tap()
+        let field = app.textFields["modelIDField"]
+        XCTAssertEqual(field.value as? String, field.placeholderValue)
         app.buttons["providerPicker"].tap()
         XCTAssertTrue(app.buttons["sdkProvider_OpenAI"].waitForExistence(timeout: 10))
         capture("sdk-provider-icons")
         app.buttons["sdkProvider_OpenAI"].tap()
+        XCTAssertEqual(field.value as? String, field.placeholderValue)
         app.buttons["chooseSDKModel"].tap()
         let row = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "sdkModel_")).firstMatch
-        XCTAssertTrue(row.waitForExistence(timeout: 10))
-        XCTAssertTrue(app.staticTexts["sdkModelSource"].label.contains("SDK 内置"))
-        let selectedID = String(row.identifier.dropFirst("sdkModel_".count))
-        capture("sdk-local-model-icons")
-        row.tap()
-        XCTAssertEqual(app.textFields["modelIDField"].value as? String, selectedID)
+        XCTAssertTrue(app.buttons["手动填写 ID"].waitForExistence(timeout: 10))
+        XCTAssertEqual(app.staticTexts["sdkModelSource"].label, "未填写 API Key")
+        XCTAssertFalse(app.buttons["refreshSDKModels"].isEnabled)
+        XCTAssertFalse(row.exists)
     }
 
     @MainActor
@@ -117,15 +143,34 @@ final class BoneAgentLabUITests: XCTestCase {
         let choose = app.buttons["chooseSDKModel"]
         reveal(choose, in: app)
         choose.tap()
-        XCTAssertTrue(app.buttons["refreshSDKModels"].waitForExistence(timeout: 10))
-        app.buttons["refreshSDKModels"].tap()
         let discovered = app.buttons["sdkModel_ui-discovered-model"]
+        XCTAssertTrue(discovered.waitForExistence(timeout: 15))
+        XCTAssertFalse(app.buttons["sdkModel_gpt-4.1-mini"].exists)
+        app.buttons["refreshSDKModels"].tap()
         XCTAssertTrue(discovered.waitForExistence(timeout: 15))
         XCTAssertTrue(app.staticTexts["sdkModelSource"].label.contains("上游已更新"))
         capture("sdk-upstream-model-list")
         discovered.tap()
         XCTAssertEqual(app.textFields["modelIDField"].value as? String, "ui-discovered-model")
         XCTAssertTrue(app.buttons["saveModelSettings"].isEnabled, "Selecting a model must preserve the unsaved key")
+    }
+
+    /// 刷新鉴权失败时必须移除上次成功的结果，并保留手填的草稿。
+    @MainActor
+    func testFailedRefreshClearsRowsButKeepsDraft() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--live-chat-ui-test", "--fail-model-refresh"]
+        app.launch()
+        openCompatibleModels(in: app, providerID: "AnthropicCompatible", draftID: "fixture-chat-model")
+        // 初次请求可见的上游候选，收到 401 后必须消失。
+        let row = app.buttons["sdkModel_ui-gateway-model"]
+        XCTAssertTrue(row.waitForExistence(timeout: 10))
+        app.buttons["refreshSDKModels"].tap()
+        XCTAssertTrue(app.buttons["手动填写 ID"].waitForExistence(timeout: 10))
+        XCTAssertEqual(app.staticTexts["sdkModelSource"].label, "鉴权失败")
+        XCTAssertFalse(row.exists)
+        app.buttons["手动填写 ID"].tap()
+        XCTAssertEqual(app.textFields["modelIDField"].value as? String, "fixture-chat-model")
     }
 
     @MainActor
@@ -190,6 +235,18 @@ final class BoneAgentLabUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["--live-chat-ui-test"]
         app.launch()
+        openCompatibleModels(in: app, providerID: providerID)
+        let model = app.buttons["sdkModel_ui-gateway-model"]
+        XCTAssertTrue(model.waitForExistence(timeout: 15))
+        XCTAssertNotEqual(model.value as? String, "已选择")
+        XCTAssertTrue(app.staticTexts["sdkModelSource"].label.contains("UI 测试替身"))
+        model.tap()
+        XCTAssertEqual(app.textFields["modelIDField"].value as? String, "ui-gateway-model")
+    }
+
+    /// 为已启动的应用配置指定匿名网关，在展开地址区前填写可选草稿，再打开上游列表。
+    @MainActor
+    private func openCompatibleModels(in app: XCUIApplication, providerID: String, draftID: String? = nil) {
         app.buttons["modelSettings"].tap()
         app.buttons["sharedModelSettings"].tap()
         app.buttons["providerPicker"].tap()
@@ -203,6 +260,11 @@ final class BoneAgentLabUITests: XCTestCase {
 
         let modelID = app.textFields["modelIDField"]
         XCTAssertEqual(modelID.value as? String, modelID.placeholderValue)
+        if let draftID {
+            modelID.tap()
+            modelID.typeText(draftID)
+            app.buttons["dismissSettingsKeyboard"].tap()
+        }
         let advanced = app.descendants(matching: .any).matching(identifier: "advancedSettings").firstMatch
         reveal(advanced, in: app)
         advanced.tap()
@@ -211,17 +273,11 @@ final class BoneAgentLabUITests: XCTestCase {
         address.tap()
         address.typeText("https://catalog-fixture.invalid/proxy/v1")
         app.buttons["dismissSettingsKeyboard"].tap()
-
+        // 地址在列表按钮下方，向下滑动回到模型区。
         let choose = app.buttons["chooseSDKModel"]
         for _ in 0..<4 where !choose.exists || !choose.isHittable { app.swipeDown(velocity: .fast) }
         XCTAssertTrue(choose.exists && choose.isHittable)
         choose.tap()
-        let model = app.buttons["sdkModel_ui-gateway-model"]
-        XCTAssertTrue(model.waitForExistence(timeout: 15))
-        XCTAssertNotEqual(model.value as? String, "已选择")
-        XCTAssertTrue(app.staticTexts["sdkModelSource"].label.contains("UI 测试替身"))
-        model.tap()
-        XCTAssertEqual(modelID.value as? String, "ui-gateway-model")
     }
 
     @MainActor
@@ -341,6 +397,7 @@ final class BoneAgentLabUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["--live-chat-ui-test", "--built-in-tools-ui-test"]
         app.launch()
+        configureChat(in: app)
         app.tabBars.buttons["实验室"].tap()
         let more = app.descendants(matching: .any).matching(identifier: "moreLabCapabilities").firstMatch
         reveal(more, in: app)
@@ -379,6 +436,7 @@ final class BoneAgentLabUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["--live-chat-ui-test"]
         app.launch()
+        configureChat(in: app)
         app.tabBars.buttons["实验室"].tap()
         let more = app.descendants(matching: .any).matching(identifier: "moreLabCapabilities").firstMatch
         reveal(more, in: app); more.tap()
@@ -431,12 +489,8 @@ final class BoneAgentLabUITests: XCTestCase {
         XCTAssertTrue(app.buttons["modelSettings"].waitForExistence(timeout: 10))
         app.buttons["modelSettings"].tap()
         app.buttons["sharedModelSettings"].tap()
-        let key = app.secureTextFields["apiKeyField"]
-        XCTAssertTrue(key.waitForExistence(timeout: 10))
-        key.tap()
-        key.typeText("ui-test-key")
+        app.selectFixtureModel()
         if preservesConversation {
-            app.buttons["dismissSettingsKeyboard"].tap()
             let options = app.staticTexts["会话与图片（可选）"]
             reveal(options, in: app); options.tap()
             let persistence = app.switches["persistConversationToggle"]
@@ -446,8 +500,7 @@ final class BoneAgentLabUITests: XCTestCase {
             waitForExpectations(timeout: 5)
             capture("persistence-enabled-settings")
         }
-        app.buttons["saveModelSettings"].tap()
-        XCTAssertTrue(app.navigationBars["模型设置"].waitForNonExistence(timeout: 10))
+        app.saveFixtureConnection()
         XCTAssertTrue(app.buttons["sendMessage"].waitForExistence(timeout: 10))
     }
 

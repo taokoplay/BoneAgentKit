@@ -1,6 +1,6 @@
 import Foundation
 
-/// 模型发现只证明远端 ID 可见；能力和协议元数据必须由本地 Catalog 合并。
+/// 模型发现只证明远端 ID 可见；上游未提供的能力保持未知，不从本地目录推断。
 public struct BoneInferenceModelDescriptor: Codable, Equatable, Sendable {
     public let id: String
     public let displayName: String

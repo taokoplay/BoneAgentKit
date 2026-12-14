@@ -199,9 +199,9 @@ let list = try await service.modelList(
 )
 ```
 
-发现请求使用当前 Base URL 下的 `/models`，不固定请求国内域名；失败时列表回退内置模型
-（Agnes 内置为空，Host 应提示重试或展示自己的缓存），并用 `discoveryOutcome` 区分
-`transportFailure` 与 `notRequested`。返回值仅提供 ID/名称，不据名称猜测 Tool、视觉能力或 Token 限制。
+发现请求使用当前 Base URL 下的 `/models`，不固定请求国内域名；仅返回本次上游结果，
+未请求或失败时列表为空，不合并或回退本地目录、缓存，并用 `discoveryOutcome` 区分状态。
+名称与能力以上游为准，未声明的能力保持未知，不据名称猜测 Tool、视觉能力或 Token 限制。
 远端图片模型的协议、画幅等仍需 Host 配置，不能将所有发现结果默认作为聊天模型。
 
 Token 限制复用 `BoneModelContextLimits`（或 `decodeFromExtraConfiguration` 的 `tokenLimits`），
@@ -210,7 +210,7 @@ SDK 不新增持久配置库，也不将同一供应商所有模型套用一个�
 无证据的限制保持未知，不自动填入 1M/64K；该类型的 source 为 official/gateway，
 自定的保守业务预算应作为请求输出预算，而非伪造官方模型能力。
 上下文窗口、独立最大输入、最大输出与单次请求预算分别管理；完整输入仍需扣除输出与安全余量。
-已有 Host 缓存需自行刷新，不会被 SDK 静默删除或迁移。
+Host 已保存的模型 ID 可以保留或手动填写；不因本次未发现而删除，也不补入本次候选列表。
 
 ## 模型列表与上游地址
 
@@ -244,14 +244,11 @@ let list = try await service.modelList(
 )
 
 switch list.discoveryOutcome {
-case .succeeded: break                       // 已合并上游结果
+case .succeeded: break                       // 本次上游发现结果
 case .notRequested: break                    // 无 models 路径或 manual
-case .transportFailure(let error): break     // 展示失败状态，列表为内置回退
+case .transportFailure(let error): break     // 展示失败状态，列表为空
 case .failed: break                          // Transport 抛出了非传输错误
 }
-
-// 只读：用 Host 自己缓存的 ID/名称构造列表，不发请求。
-let cached = try BoneInferenceProviderModelList(entry: entry, discovered: descriptors)
 ```
 
 服务的范围仅限 Provider 目录、模型列表与端点解析：文本推理仍走 `BoneInferenceEngine` 实现
@@ -262,18 +259,17 @@ let cached = try BoneInferenceProviderModelList(entry: entry, discovered: descri
 
 - 列表端点优先按当前 `configuration.baseURL` 解析目录的 `apiPaths.models`，因此代理或自定义网关会跟随同一地址；`modelDiscovery.endpoint` 只在缺少相对路径时作为绝对回退。
 - 目录已为 Anthropic、OpenAI、DeepSeek、Kimi、Zhipu、Doubao、通义千问、MiMo、MiniMax、SiliconFlow 等渠道声明 `models` 路径。普通相对路径跟随当前 base 的路径前缀；`{origin}` 表示只取 base 的 scheme/host/port，用于模型列表固定在站点根路径、对话端点带前缀的渠道（如 DeepSeek、Kimi Anthropic、MiMo、MiniMax）。
-- 智谱聊天模型以当前账号的发现结果为准，不预设或回退到固定 GLM 型号。普通智谱用 `{base}/models`（默认 `https://open.bigmodel.cn/api/paas/v4/models`），智谱 Coding Plan 用 `{base}/v1/models`（默认 `https://open.bigmodel.cn/api/anthropic/v1/models`）。使用对应渠道的 API Key，加载后由用户选模；普通智谱保留 CogView 图像条目，两条聊天配置及现有模型 ID 不变。
-- 小米 Token Plan 先尝试上游列表，失败后回退内置模型。
+- 所有渠道的候选仅来自本次上游发现。普通智谱用 `{base}/models`（默认 `https://open.bigmodel.cn/api/paas/v4/models`），智谱 Coding Plan 用 `{base}/v1/models`（默认 `https://open.bigmodel.cn/api/anthropic/v1/models`）。使用对应渠道的 API Key，加载后由用户选模；本地目录中的聊天或图像条目都不补入候选。
 - OpenAI 与 Anthropic 兼容格式需要用户配置基址，无默认模型。OpenAI 先试 `{base}/models`（Bearer），若不可用且路径未含末尾 `/v1`，再试同源 `{base}/v1/models`；Anthropic 使用 `{base}/v1/models?limit=1000`（`x-api-key` 和 `anthropic-version`），不会重复拼接 `/v1`。识别匹配协议的完整操作地址，未知完整地址不探测。兼容渠道可无 Key 查列表；探测共用 12 秒预算，聊天端点和凭据要求不变。
 - MiniMax 与通义千问 Anthropic 渠道的模型列表不在 `/anthropic` 前缀下：MiniMax 为 `{origin}/v1/models`（`Authorization: Bearer`），通义千问为 `{origin}/compatible-mode/v1/models`。不要按 Anthropic 版本路径机械推导，否则会命中 404 或错误的鉴权入口。
-- 火山方舟 Coding Plan 等仍没有可确认的列表端点，保持内置列表，不做无证据探测。
-- 上游成功时，内置顺序在前，远端新增按发现顺序追加；重复 ID 保留内置显示名与能力，只补 `.discovery` 来源。
-- 上游失败时返回目录内置模型（`remote` 可能为空），`discoveryOutcome` 披露失败类型；回退列表不代表在线可用性已核验。
+- 未声明发现端点的渠道不猜测地址；火山方舟 Coding Plan 未配置支持当前聊天凭据的模型发现端点，候选保持为空，可手动填写模型 ID。
+- 上游成功时仅返回本次发现结果，按发现顺序去重；名称与能力以上游为准，不合并本地模型，不补入缓存或本地名称、能力。
+- 未请求或失败时返回空列表，`discoveryOutcome` 保留实际状态；兼容网关仍允许上述同站路径 fallback，这不改变候选只取本次上游的规则。
 - 兼容网关可能用 HTTP 200 + `success: false` 返回业务错误；SDK 会按错误码映射为 `.transportFailure(.invalidCredential)` 或 `.httpStatus`，Host 可据此提示“令牌过期/套餐不支持”，而不是统一显示“请求失败”。
-- 上游失败时会输出一行控制台日志，例如 `[BoneInference] model list upstream failed provider=OpenAI reason=httpStatus(500) fallback=2`；日志不含 URL、Header、凭据或响应正文。
+- 上游失败时会输出一行安全控制台日志；日志不含 URL、Header、凭据或响应正文。
 - `notRequested` 表示没有 `models` 路径（例如编码包渠道）或 `manual` 目录；`manual` 始终返回空列表，由 Host 维护用户模型。
-- 发现结果的能力字段恒为空集，接近“仅证明 ID 可见”。不要据此授予 Tool、视觉或 token 限制。
-- 未知 Provider ident 会抛出 `BoneInferenceService.Error.unknownProvider`；基址、路径非法等调用方配置错误也会抛出。上游网络与解析失败通过 `discoveryOutcome` 报告并返回内置回退列表。
+- 上游未提供的能力保持未知；发现成功只证明 ID 可见，不等于 Tool、视觉等能力已执行验证。本地目录仍可提供 Provider 配置及已选 ID 的容量、协议元数据，不作为候选来源。
+- 未知 Provider ident 会抛出 `BoneInferenceService.Error.unknownProvider`；基址、路径非法等调用方配置错误也会抛出。上游网络与解析失败通过 `discoveryOutcome` 报告并返回空列表。
 - `BoneInferenceProviderCatalog.Error` 实现 `LocalizedError`，`localizedDescription` 直接指出供应商与字段，例如“供应商 KimiCodingPlan 的 modelDiscovery.endpoint 不是合法的 https 地址。”；Host 可直接展示，不必再按枚举序号自行映射。文案只含目录字段与标识，不含凭据或请求内容。
 - 需要展示非 `chat` 操作时使用 `entry.resolvedEndpoint(operation:modelID:overrideBaseURL:)`；需要发请求时仍走 `BoneInferenceProviderRequestBuilder`，`resolvedEndpoint` 不校验传输安全策略。
 
@@ -396,17 +392,17 @@ Harness 或 checkpoint，也不会改变 App 的错误映射逻辑。
 ## Host 从静态 Agnes 目录迁移
 
 `remote` 是模型目录来源，不是 NewAPI 响应协议。Agnes 使用标准 OpenAI 列表，展示层统一通过
-`BoneInferenceService.modelList(forProvider:configuration:)` 获取（失败自动回退内置），
+`BoneInferenceService.modelList(forProvider:configuration:)` 获取本次上游候选（未请求或失败时为空），
 不要要求 `success: true`；NewAPI 原有校验不要为此放宽。
 
-列表合并已由服务处理；持久化用户配置时仍建议 Host 执行以下显式流程：
+列表由服务按本次发现顺序去重，不合并本地目录或缓存；持久化用户配置时仍建议 Host 执行以下显式流程：
 
 1. 保留原 Base URL、凭据引用及用户已选模型，按当前站点请求发现。
 2. 用“站点身份 + 模型 ID”匹配已保存记录，不仅按显示名匹配。
 3. 已有记录仅更新发现状态/名称等目录字段；保留用户预算、协议变体、图片参数、启停和身份。
 4. 新记录只保存 ID/名称及来源，不猜 Tool/视觉能力或 Token 限制，不自动启用全部模型。
 5. 本次未出现的旧模型标记为未发现，交给用户处理，不直接删除配置。
-6. 发现失败保持错误；若展示缓存，应标注缓存时间与失败状态，不作为新发现成功。
+6. 发现失败保留错误状态并清空候选；已保存的 ID 可继续保留或手动填写，不用缓存补回候选。
 
 SDK 不管理 Host 数据库或目录管理标记。升级测试应覆盖 alpha.13 旧缓存、国际地址、
 图片模型参数保留、未知能力及发现失败，并与 NewAPI 专用协议测试独立。

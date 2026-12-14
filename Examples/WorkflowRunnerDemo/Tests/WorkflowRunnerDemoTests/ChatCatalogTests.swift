@@ -20,9 +20,6 @@ struct ChatCatalogTests: Sendable {
             #expect(provider.title == entry.title)
             #expect(provider.iconID == entry.iconID)
             #expect(provider.defaultBaseURL == entry.defaultBaseURL?.absoluteString ?? "")
-            #expect(provider.defaultModelID == entry.models.first {
-                !$0.deprecated && $0.capabilities.contains(.chat)
-            }?.id ?? "")
             #expect(provider.kind == entry.providerKind)
             #expect(provider.authenticationMode == entry.authenticationMode)
             #expect(!provider.isLegacyOpenAIConnection)
@@ -38,11 +35,9 @@ struct ChatCatalogTests: Sendable {
         var settings = DemoLiveChatSettings()
         settings.selectProvider(provider)
         #expect(settings.modelID.isEmpty)
-        #expect(provider.usesAccountModelList)
         let body = Data(#"{"data":[{"id":"glm-5.3"},{"id":"glm-5.3-flash"}]}"#.utf8)
         let transport = ChatCatalogHTTPStub(.response(200, body))
         let catalog = try DemoChatCatalog(catalog: .bundled(), transport: transport)
-        #expect(try DemoChatCatalog.chatModels(in: catalog.localModels(for: settings)).isEmpty)
         #expect(await transport.requests.isEmpty)
         let listing = try await catalog.modelList(for: settings, apiKey: ChatCatalogFixtures.key)
         #expect(listing.discoveryOutcome == .succeeded)
@@ -54,55 +49,52 @@ struct ChatCatalogTests: Sendable {
         #expect(try JSONDecoder().decode(DemoLiveChatSettings.self, from: saved).modelID == "glm-5.2")
     }
 
+    /// 首次启动、旧配置缺失 ID 以及切换渠道时均不从目录预选型号。
     @Test
-    func localModelsNeedNoModelOrKeyAndNeverUseTransport() async throws {
-        let bundled = try BoneInferenceProviderCatalog.bundled()
-        let transport = ChatCatalogHTTPStub(.failure(ChatCatalogFixtures.networkFailure))
-        let catalog = DemoChatCatalog(catalog: bundled, transport: transport)
+    func noProviderPreselectsOrRestoresAnImplicitModel() throws {
+        var settings = DemoLiveChatSettings()
+        #expect(settings.modelID.isEmpty)
         for provider in DemoChatProvider.allCases {
-            let entry = try #require(bundled.provider(ident: provider.catalogIdent))
-            var settings = ChatCatalogFixtures.settings(provider: provider)
-            settings.baseURL = "invalid URL"
-            settings.modelID = ""
-            settings.maximumOutputTokens = 0
-            settings.systemPrompt = String(repeating: "x", count: 16_385)
-            let list = try catalog.localModels(for: settings)
-            #expect(list.models.map(\.id) == entry.models.map(\.id))
-            #expect(list.baseURL == entry.defaultBaseURL)
-            #expect(list.discoveryOutcome == .notRequested)
-            #expect(DemoChatCatalog.chatModels(in: list).map(\.id) == entry.models.filter {
-                !$0.deprecated && $0.capabilities.contains(.chat)
-            }.map(\.id))
-            #expect(list.models.allSatisfy { $0.origins == [.catalog] })
+            settings.modelID = "previous-selection"
+            settings.selectProvider(provider)
+            #expect(settings.modelID.isEmpty)
+            // 模拟没有 modelID 字段的历史偏好。
+            let data = try JSONEncoder().encode(["provider": provider.rawValue])
+            #expect(try JSONDecoder().decode(DemoLiveChatSettings.self, from: data).modelID.isEmpty)
         }
-        var overridden = ChatCatalogFixtures.settings()
-        overridden.baseURL = "  https://catalog-proxy.invalid/custom/v1  "
-        let list = try catalog.localModels(for: overridden)
-        let entry = try #require(bundled.provider(ident: overridden.provider.catalogIdent))
-        let baseURL = try #require(URL(string: overridden.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)))
-        #expect(list.baseURL == baseURL)
-        for model in list.models {
-            #expect(model.chatEndpoint == (try entry.resolvedEndpoint(
-                operation: "chat", modelID: model.id, overrideBaseURL: baseURL
-            )))
-        }
-        #expect(await transport.requests.isEmpty)
     }
 
+    /// 尚未选模型时可保存独立偏好，但不能创建推理配置或绕过其他字段校验。
     @Test
-    func chatFilteringUsesDeclaredCapabilitiesAndDeprecation() throws {
+    func preferencesDoNotRequireAModelUntilInference() throws {
+        // 首次启动尚无型号，用户可以先配置提示词和搜索。
+        var settings = DemoLiveChatSettings()
+        settings.systemPrompt = "先配置助手"
+        #expect(try settings.validatedPreferences() == settings)
+        #expect(throws: DemoChatConfigurationError.missingModel) {
+            try settings.providerConfiguration(apiKey: ChatCatalogFixtures.key)
+        }
+        settings.maximumOutputTokens = 0
+        #expect(throws: DemoChatConfigurationError.invalidOutputLimit) { try settings.validatedPreferences() }
+    }
+
+    /// 即使本地标记为退役或图片，也只按上游明确的能力筛选。
+    @Test
+    func chatFilteringUsesOnlyDiscoveryCapabilities() throws {
         let entry = ChatCatalogFixtures.entry(models: [
             .init(id: "looks-like-an-image", displayName: "Chat", capabilities: [.chat], protocolVariant: .openAI),
             .init(id: "looks-like-chat", displayName: "Image", capabilities: [.image], protocolVariant: .openAI),
             .init(id: "retired-chat", displayName: "Retired", capabilities: [.chat], protocolVariant: .openAI, deprecated: true),
         ])
         let list = try BoneInferenceProviderModelList(entry: entry, discovered: [
+            .init(id: "retired-chat", displayName: "Available again"),
+            .init(id: "looks-like-chat", displayName: "Chat", capabilities: [.chat]),
             .init(id: "unknown-image-name", displayName: "Unknown"),
             .init(id: "explicit-image", displayName: "Image", capabilities: [.image]),
             .init(id: "explicit-chat", displayName: "Chat", capabilities: [.chat]),
         ])
         #expect(DemoChatCatalog.chatModels(in: list).map(\.id) == [
-            "looks-like-an-image", "unknown-image-name", "explicit-chat",
+            "retired-chat", "looks-like-chat", "unknown-image-name", "explicit-chat",
         ])
     }
 
@@ -118,7 +110,7 @@ struct ChatCatalogTests: Sendable {
     }
 
     @Test
-    func discoveryAcceptsEmptyModelFollowsUserBaseAndMergesSDKOrigins() async throws {
+    func discoveryAcceptsEmptyModelFollowsUserBaseAndUsesOnlyUpstream() async throws {
         let bundled = try BoneInferenceProviderCatalog.bundled()
         let entry = try #require(bundled.provider(ident: DemoChatProvider.openAI.catalogIdent))
         let knownID = try #require(entry.models.first { !$0.deprecated && $0.capabilities.contains(.chat) }?.id)
@@ -140,8 +132,9 @@ struct ChatCatalogTests: Sendable {
         }
         let list = try await catalog.modelList(for: settings, apiKey: ChatCatalogFixtures.key)
         #expect(list.discoveryOutcome == .succeeded)
-        #expect(list.models.map(\.id) == entry.models.map(\.id) + [discoveredID])
-        #expect(list.models.first { $0.id == knownID }?.origins == [.catalog, .discovery])
+        #expect(list.models.map(\.id) == [knownID, discoveredID])
+        #expect(list.models.allSatisfy { $0.origins == [.discovery] && $0.catalogModel == nil })
+        #expect(list.models.first?.displayName == knownID)
         let remote = try #require(list.models.first { $0.id == discoveredID })
         #expect(remote.origins == [.discovery])
         #expect(remote.catalogModel == nil)
@@ -157,22 +150,20 @@ struct ChatCatalogTests: Sendable {
     }
 
     @Test(arguments: [500, 200])
-    func upstreamFailureFallsBackWithoutReportingDiscoverySuccess(status: Int) async throws {
+    func upstreamFailureReturnsEmptyWithoutReportingDiscoverySuccess(status: Int) async throws {
         let bundled = try BoneInferenceProviderCatalog.bundled()
-        let entry = try #require(bundled.provider(ident: DemoChatProvider.openAI.catalogIdent))
         let transport = ChatCatalogHTTPStub(.response(status, Data(#"{"error":"fixture-upstream-error"}"#.utf8)))
         let catalog = DemoChatCatalog(catalog: bundled, transport: transport)
         let list = try await catalog.modelList(for: ChatCatalogFixtures.settings(), apiKey: ChatCatalogFixtures.key)
         let expected: BoneInferenceProviderModelList.DiscoveryOutcome = status == 500
             ? .transportFailure(.httpStatus(500)) : .transportFailure(.invalidResponse)
         #expect(list.discoveryOutcome == expected)
-        #expect(list.models.map(\.id) == entry.models.map(\.id))
-        #expect(list.models.allSatisfy { $0.origins == [.catalog] })
+        #expect(list.models.isEmpty)
         #expect(await transport.requests.count == 1)
     }
 
     @Test
-    func injectedCatalogUsesSDKServiceAndItsOwnFallbackModels() async throws {
+    func injectedCatalogCannotSupplyFallbackModels() async throws {
         let entry = ChatCatalogFixtures.entry(models: [
             .init(id: "fixture-injected-model", displayName: "Injected", capabilities: [.chat], protocolVariant: .openAI),
         ])
@@ -182,7 +173,7 @@ struct ChatCatalogTests: Sendable {
         settings.modelID = ""
         let list = try await catalog.modelList(for: settings, apiKey: ChatCatalogFixtures.key)
         #expect(list.discoveryOutcome == .transportFailure(ChatCatalogFixtures.networkFailure))
-        #expect(list.models.map(\.id) == entry.models.map(\.id))
+        #expect(list.models.isEmpty)
         #expect(await transport.requests.count == 1)
     }
 
@@ -195,8 +186,6 @@ struct ChatCatalogTests: Sendable {
         settings.selectProvider(.customOpenAI)
         settings.baseURL = "https://catalog-fixture.invalid/v1"
         #expect(settings.modelID.isEmpty)
-        let local = try catalog.localModels(for: settings)
-        #expect(local.models.isEmpty)
         #expect(await transport.requests.isEmpty)
         let discovered = try await catalog.modelList(for: settings, apiKey: "")
         #expect(discovered.models.map(\.id) == ["fixture-gateway-model"])
@@ -232,7 +221,7 @@ struct ChatCatalogTests: Sendable {
     }
 
     @Test
-    func cancelledDiscoveryCannotPublishSDKFallback() async throws {
+    func cancelledDiscoveryCannotPublishResults() async throws {
         let transport = ChatCatalogHTTPStub(.cancelCurrentTask)
         let catalog = DemoChatCatalog(catalog: try .bundled(), transport: transport)
         let pending = Task {
@@ -240,7 +229,7 @@ struct ChatCatalogTests: Sendable {
         }
         do {
             _ = try await pending.value
-            Issue.record("Cancelled discovery unexpectedly published a fallback list")
+            Issue.record("Cancelled discovery unexpectedly published a list")
         } catch {
             #expect(error is CancellationError)
         }
@@ -298,12 +287,13 @@ struct ChatCatalogTests: Sendable {
 
         var selected = old
         selected.selectProvider(.deepSeek)
+        #expect(selected.modelID.isEmpty)
+        selected.modelID = "new-selection"
         let entry = try #require(BoneInferenceProviderCatalog.bundled().provider(ident: "DeepSeek"))
         let newConfiguration = try selected.providerConfiguration(apiKey: ChatCatalogFixtures.key)
         #expect(selected.provider.rawValue == entry.ident)
         #expect(!selected.provider.isLegacyOpenAIConnection)
         #expect(selected.baseURL == entry.defaultBaseURL?.absoluteString)
-        #expect(selected.modelID == entry.models.first { !$0.deprecated && $0.capabilities.contains(.chat) }?.id)
         #expect(newConfiguration.kind == entry.providerKind)
         #expect(newConfiguration.authenticationMode == entry.authenticationMode)
         #expect(newConfiguration.endpointOverrides == entry.apiPaths)
@@ -318,7 +308,6 @@ struct ChatCatalogTests: Sendable {
         for entry in bundled.providers where entry.apiPaths["chat"] != nil {
             let provider = DemoChatProvider(rawValue: entry.ident)
             var settings = ChatCatalogFixtures.settings(provider: provider)
-            settings.modelID = provider.defaultModelID.isEmpty ? "user-supplied-model" : provider.defaultModelID
             let configuration = try settings.providerConfiguration(apiKey: ChatCatalogFixtures.key)
             #expect(configuration.kind == entry.providerKind)
             #expect(configuration.authenticationMode == entry.authenticationMode)
@@ -386,8 +375,8 @@ struct ChatCatalogTests: Sendable {
             }
         }
         let empty = DemoChatCatalog(catalog: .init(schemaVersion: 1, catalogVersion: 1, verifiedAt: "fixture", providers: []), transport: transport)
-        ChatCatalogFixtures.expectError(.unknownProvider) {
-            _ = try empty.localModels(for: ChatCatalogFixtures.settings())
+        await #expect(throws: DemoChatConfigurationError.unknownProvider) {
+            _ = try await empty.modelList(for: ChatCatalogFixtures.settings(), apiKey: ChatCatalogFixtures.key)
         }
         #expect(await transport.requests.isEmpty)
         for error in [DemoChatConfigurationError.unknownProvider, .catalogUnavailable, .fullEndpointDiscovery, .unsupportedFullEndpointURL] {
@@ -457,7 +446,7 @@ private enum ChatCatalogFixtures {
         var settings = DemoLiveChatSettings()
         settings.selectProvider(provider)
         if settings.baseURL.isEmpty { settings.baseURL = "https://catalog-fixture.invalid" }
-        if settings.modelID.isEmpty { settings.modelID = "user-supplied-model" }
+        settings.modelID = "user-supplied-model"
         return settings
     }
 

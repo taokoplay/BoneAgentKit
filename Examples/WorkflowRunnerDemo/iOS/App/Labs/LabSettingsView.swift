@@ -12,7 +12,7 @@ struct LabSettingsView: View {
                 } label: {
                     VStack(alignment: .leading, spacing: 6) {
                         Label("模型连接", systemImage: "network")
-                        Text("\(workspace.store.settings.provider.title) · \(workspace.store.settings.modelID)")
+                        Text("\(workspace.store.settings.provider.title) · \(workspace.store.settings.modelSelectionLabel)")
                             .font(.subheadline).foregroundStyle(.secondary)
                     }
                     .frame(minHeight: 44, alignment: .leading)

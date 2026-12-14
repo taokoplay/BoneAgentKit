@@ -1,12 +1,11 @@
 import Foundation
 
-/// 单个 Provider 的只读模型列表，合并内置声明与上游发现结果。
+/// 单个 Provider 的只读模型列表，仅投影上游发现结果。
 ///
-/// 该类型只做投影与合并，不联网、不持久化；需要请求上游时使用
-/// `BoneInferenceProviderModelListLoader`，需要展示缓存时直接调用本类型初始化器。
-/// `discoveryOutcome` 披露列表与实际上游状态的关系。
+/// 通过 `BoneInferenceService.modelList(forProvider:configuration:)` 请求上游；
+/// 本类型不联网、不持久化，也不使用目录中的模型声明补全结果。
 public struct BoneInferenceProviderModelList: Equatable, Sendable {
-    /// 单个模型在本次列表中的来源；同时命中内置与远端时包含两个取值。
+    /// 保留 `catalog` 以兼容既有调用方；服务返回的模型只有 `discovery` 来源。
     public enum Origin: String, Codable, Hashable, Sendable {
         case catalog
         case discovery
@@ -24,7 +23,7 @@ public struct BoneInferenceProviderModelList: Equatable, Sendable {
         case failed
     }
 
-    /// 合并后的模型条目。
+    /// 上游模型条目。
     public struct Model: Equatable, Sendable {
         public let id: String
         public let displayName: String
@@ -32,7 +31,7 @@ public struct BoneInferenceProviderModelList: Equatable, Sendable {
         public let capabilities: Set<BoneInferenceProviderCatalog.Capability>
         /// 目录 `chat` 操作解析出的上游地址；未声明或没有可用基址时为 `nil`。
         public let chatEndpoint: URL?
-        /// 命中的内置声明；远端新发现为 `nil`，不代表能力缺失。
+        /// 兼容旧版调用方；上游列表不查本地声明，此字段为 `nil`。
         public let catalogModel: BoneInferenceProviderCatalog.Model?
 
         public init(
@@ -58,12 +57,10 @@ public struct BoneInferenceProviderModelList: Equatable, Sendable {
     /// Host 实际使用的基址；列表地址与模型端点都由它解析。
     public let baseURL: URL?
     public let models: [Model]
-    /// 上游模型列表请求的结果；模型本身仍可能是回退后的内置列表。
+    /// 上游模型列表请求的结果；服务未请求或请求失败时列表为空。
     public let discoveryOutcome: DiscoveryOutcome
 
-    /// 用内置目录与调用方缓存的发现结果构建列表，不发网络请求。
-    ///
-    /// 内置模型保持目录顺序，仅存在于远端的模型按发现顺序追加。
+    /// 按发现顺序投影模型，同 ID 仅保留首条。目录只提供渠道信息和聊天端点。
     public init(
         entry: BoneInferenceProviderCatalog.Entry,
         discovered: [BoneInferenceModelDescriptor] = [],
@@ -71,26 +68,9 @@ public struct BoneInferenceProviderModelList: Equatable, Sendable {
         discoveryOutcome: DiscoveryOutcome = .notRequested
     ) throws {
         let resolvedBaseURL = baseURL ?? entry.defaultBaseURL
-        let discoveredIDs = Set(discovered.map(\.id))
         var seen = Set<String>()
         var models: [Model] = []
-        models.reserveCapacity(entry.models.count + discovered.count)
-
-        for model in entry.models {
-            seen.insert(model.id)
-            models.append(Model(
-                id: model.id,
-                displayName: model.displayName,
-                origins: discoveredIDs.contains(model.id) ? [.catalog, .discovery] : [.catalog],
-                capabilities: model.capabilities,
-                chatEndpoint: try entry.resolvedEndpoint(
-                    operation: "chat",
-                    modelID: model.id,
-                    overrideBaseURL: resolvedBaseURL
-                ),
-                catalogModel: model
-            ))
-        }
+        models.reserveCapacity(discovered.count)
 
         for descriptor in discovered where seen.insert(descriptor.id).inserted {
             let trimmedName = descriptor.displayName.trimmingCharacters(

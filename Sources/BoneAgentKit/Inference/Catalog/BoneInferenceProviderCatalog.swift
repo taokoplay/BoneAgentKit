@@ -12,7 +12,7 @@ public struct BoneInferenceProviderCatalog: Equatable, Sendable {
         case customOpenAI
     }
 
-    /// 模型目录来源。
+    /// 目录声明模式。`local` 表示可携带本地元数据，不代表可用模型来源。
     public enum CatalogMode: String, Codable, Sendable {
         case local
         case remote
@@ -107,6 +107,7 @@ public struct BoneInferenceProviderCatalog: Equatable, Sendable {
         public let sortOrder: Int
         public let apiPaths: [String: String]
         public let discovery: Discovery?
+        /// 静态模型声明供已选型号核对元数据，不代表当前账号可见的模型列表。
         public let models: [Model]
 
         public init(

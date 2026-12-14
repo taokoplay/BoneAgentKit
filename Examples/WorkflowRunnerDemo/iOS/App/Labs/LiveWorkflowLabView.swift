@@ -51,7 +51,7 @@ struct LiveWorkflowLabView: View {
 
             Section {
                 LabeledContent("服务商", value: settings.provider.title)
-                LabeledContent("模型", value: settings.modelID)
+                LabeledContent("模型", value: settings.modelSelectionLabel)
                     .textSelection(.enabled)
                 LabeledContent("工具范围", value: settings.enablesCalculator ? "本地只读计算器" : "无工具")
                     .accessibilityIdentifier("workflowCalculatorScope")

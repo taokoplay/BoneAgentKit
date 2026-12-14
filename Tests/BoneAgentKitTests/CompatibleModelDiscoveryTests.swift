@@ -22,6 +22,7 @@ final class CompatibleModelDiscoveryTests: XCTestCase {
             "https://gateway.example.invalid:8443/proxy/v1/models",
         ])
         XCTAssertTrue(requests.allSatisfy { $0.httpMethod == "GET" && $0.timeoutInterval <= 12 })
+        XCTAssertTrue(requests.allSatisfy { $0.cachePolicy == .reloadIgnoringLocalCacheData })
         XCTAssertTrue(requests.allSatisfy { $0.value(forHTTPHeaderField: "Authorization") == "Bearer fixture" })
         XCTAssertEqual(list.baseURL, input)
         XCTAssertEqual(list.discoveryOutcome, .succeeded)

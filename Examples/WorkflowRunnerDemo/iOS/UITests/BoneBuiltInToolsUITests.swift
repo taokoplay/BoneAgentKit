@@ -139,11 +139,8 @@ final class BoneBuiltInToolsUITests: XCTestCase {
         XCTAssertTrue(app.buttons["modelSettings"].waitForExistence(timeout: 10))
         app.buttons["modelSettings"].tap()
         app.buttons["sharedModelSettings"].tap()
-        let key = app.secureTextFields["apiKeyField"]
-        XCTAssertTrue(key.waitForExistence(timeout: 10))
-        key.tap(); key.typeText("ui-test-key")
-        app.buttons["saveModelSettings"].tap()
-        XCTAssertTrue(app.navigationBars["模型设置"].waitForNonExistence(timeout: 10))
+        app.selectFixtureModel()
+        app.saveFixtureConnection()
         app.tabBars.buttons["实验室"].tap()
         XCTAssertTrue(app.buttons["labRunTask"].waitForExistence(timeout: 10))
         let tools = app.descendants(matching: .any).matching(identifier: "labToolChoices").firstMatch

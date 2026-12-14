@@ -3,7 +3,7 @@ import Foundation
 /// Provider 目录与模型列表的唯一公开入口。
 ///
 /// 服务持有不可变目录和可注入的 HTTP Transport，不保存凭据、不缓存发现结果、不写磁盘。
-/// 获取模型列表统一调用 `modelList(forProvider:configuration:)`：先请求上游，失败回退内置目录。
+/// 获取模型列表统一调用 `modelList(forProvider:configuration:)`，只返回上游发现的模型。
 /// 需要代理或自定义网络时通过初始化器注入 Transport，而不是另建并行的发现入口。
 ///
 /// 范围边界：推理执行仍使用 `BoneInferenceEngine` 实现，多轮与工具编排使用
@@ -45,7 +45,7 @@ public final class BoneInferenceService: @unchecked Sendable {
         catalog.provider(ident: ident)
     }
 
-    /// 获取指定 Provider 的模型列表：先请求上游，失败回退内置模型。
+    /// 获取指定 Provider 的上游模型列表；未请求或失败时返回空列表并保留 `discoveryOutcome`。
     public func modelList(
         forProvider ident: String,
         configuration: BoneInferenceProviderConfiguration

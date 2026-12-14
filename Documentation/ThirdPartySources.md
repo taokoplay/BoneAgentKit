@@ -5,12 +5,12 @@
 Task 1 没有复制或嵌入第三方源码、注释或 Fixture。模型目录的公开声明数据在
 `Sources/BoneAgentKit/Resources/AIProviderDefaults.json` 中以有限字段快照形式纳入，来源为
 `models.dev/api.json` 及其 GitHub 生成源；对应 MIT 许可证原文保留在
-`Sources/BoneAgentKit/Resources/ModelsDev-LICENSE.txt`。这批数据只用于可追溯的模型元数据展示与 Host 选择，不能当作官方执行验证，也不授予 SDK 能力。
+`Sources/BoneAgentKit/Resources/ModelsDev-LICENSE.txt`。这批数据只用于 Provider 配置及已选 ID 的可追溯容量、协议元数据，不作为模型候选来源，不能当作官方执行验证，也不授予 SDK 能力。
 
 来源与固定提交、展开规则和逐字段对照见 [ModelMetadataAndReasoning](ModelMetadataAndReasoning.md)
 及 `.context/models-dev-audit/2026-10-09-cross-check.md`。
 
-2026-11-25 的 Provider 兼容模型发现、响应字段归一化、endpoint fallback、超时和匿名读取逻辑均为 BoneAgentKit 自有实现。它们没有复制兼容网关的 SDK 或服务端代码。`models.dev` 快照只用于有限的展示元数据和 Host 选择，不能证明当前账号可用，也不能证明模型能力已经通过 Provider Smoke。
+2026-11-25 的 Provider 兼容模型发现、响应字段归一化、endpoint fallback、超时和匿名读取逻辑均为 BoneAgentKit 自有实现。它们没有复制兼容网关的 SDK 或服务端代码。`models.dev` 快照不合并到上游候选列表，也不在发现失败时作为回退，不能证明当前账号可用，也不能证明模型能力已经通过 Provider Smoke。
 
 ## 仅作思想参考
 

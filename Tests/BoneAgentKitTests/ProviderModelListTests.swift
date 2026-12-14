@@ -21,33 +21,38 @@ final class ProviderModelListTests: XCTestCase {
         ).load(for: entry)
     }
 
-    // MARK: - Catalog merge
+    // MARK: - 上游列表投影
 
-    func testLocalListingKeepsCatalogOrderAndAppendsDiscoveredModels() throws {
+    /// 本地声明不能补入候选项，同 ID 重复时保留上游首次出现的顺序与名称。
+    func testListingKeepsOnlyUniqueDiscoveredModelsInResponseOrder() throws {
         let openAI = try entry("OpenAI")
+        XCTAssertTrue(try BoneInferenceProviderModelList(entry: openAI).models.isEmpty)
         let listing = try BoneInferenceProviderModelList(entry: openAI, discovered: [
             .init(id: "gpt-future", displayName: "GPT Future"),
             .init(id: "gpt-4.1-mini", displayName: "Remote Rename"),
+            .init(id: "gpt-future", displayName: "Duplicate"),
         ])
 
         XCTAssertEqual(listing.providerIdent, "OpenAI")
         XCTAssertEqual(listing.catalogMode, .local)
         XCTAssertEqual(listing.baseURL, URL(string: "https://api.openai.com/v1"))
-        XCTAssertEqual(listing.models.map(\.id), ["gpt-4.1-mini", "gpt-image-1", "gpt-future"])
+        XCTAssertEqual(listing.models.map(\.id), ["gpt-future", "gpt-4.1-mini"])
+        XCTAssertEqual(listing.models.first?.displayName, "GPT Future")
         XCTAssertEqual(listing.discoveryOutcome, .notRequested)
     }
 
-    func testDiscoveredDuplicateKeepsCatalogMetadataAndAddsOrigin() throws {
+    /// 即便命中同名声明，也不能用本地能力或展示名覆盖上游。
+    func testDiscoveredModelIgnoresMatchingCatalogMetadata() throws {
         let openAI = try entry("OpenAI")
         let listing = try BoneInferenceProviderModelList(entry: openAI, discovered: [
             .init(id: "gpt-4.1-mini", displayName: "Remote Rename", capabilities: [.image]),
         ])
 
         let model = try XCTUnwrap(listing.models.first)
-        XCTAssertEqual(model.origins, [.catalog, .discovery])
-        XCTAssertEqual(model.displayName, "GPT-4.1 Mini")
-        XCTAssertEqual(model.capabilities, [.chat])
-        XCTAssertNotNil(model.catalogModel)
+        XCTAssertEqual(model.origins, [.discovery])
+        XCTAssertEqual(model.displayName, "Remote Rename")
+        XCTAssertEqual(model.capabilities, [.image])
+        XCTAssertNil(model.catalogModel)
         XCTAssertEqual(model.chatEndpoint, URL(string: "https://api.openai.com/v1/chat/completions"))
     }
 
@@ -109,7 +114,7 @@ final class ProviderModelListTests: XCTestCase {
         )
     }
 
-    // MARK: - Upstream first, catalog fallback
+    // MARK: - 仅上游发现，未请求或失败时返回空列表
 
     func testManualProviderReturnsEmptyListingWithoutRequest() async throws {
         let source = try entry("OpenAICompatible")
@@ -118,7 +123,7 @@ final class ProviderModelListTests: XCTestCase {
             providerKind: source.providerKind, providerProtocol: source.providerProtocol,
             authenticationMode: source.authenticationMode, defaultBaseURL: nil, inviteURL: nil,
             documentationURL: nil, catalogMode: .manual, sortOrder: source.sortOrder,
-            apiPaths: source.apiPaths, discovery: nil, models: []
+            apiPaths: source.apiPaths, discovery: nil, models: try entry("OpenAI").models
         )
         let configuration = BoneInferenceProviderConfiguration(
             kind: .custom,
@@ -136,15 +141,16 @@ final class ProviderModelListTests: XCTestCase {
         XCTAssertNil(sent)
     }
 
-    func testRemoteWithoutDiscovererReturnsBuiltInListWithoutRequest() async throws {
-        let agnes = try entry("Agnes")
+    /// 未注入发现客户端时，不允许从目录构造模型列表。
+    func testWithoutDiscovererReturnsEmptyListWithoutRequest() async throws {
+        let openAI = try entry("OpenAI")
         let configuration = BoneInferenceProviderConfiguration(
-            kind: .agnes,
+            kind: .openAI,
             apiKey: "fixture",
-            baseURL: URL(string: "https://apihub.agnes-ai.com/v1")!
+            baseURL: try XCTUnwrap(openAI.defaultBaseURL)
         )
 
-        let listing = try await load(agnes, configuration)
+        let listing = try await load(openAI, configuration)
 
         XCTAssertTrue(listing.models.isEmpty)
         XCTAssertEqual(listing.discoveryOutcome, .notRequested)
@@ -174,7 +180,7 @@ final class ProviderModelListTests: XCTestCase {
         XCTAssertEqual(sent?.authenticationMode, .bearer)
     }
 
-    func testRemoteDiscoveryFailureFallsBackToEmptyBuiltInList() async throws {
+    func testRemoteDiscoveryFailureReturnsEmptyList() async throws {
         let agnes = try entry("Agnes")
         let configuration = BoneInferenceProviderConfiguration(
             kind: .agnes,
@@ -209,7 +215,7 @@ final class ProviderModelListTests: XCTestCase {
         XCTAssertEqual(listing.discoveryOutcome, .succeeded)
     }
 
-    func testLocalDiscoverySuccessMergesWithBuiltInCatalog() async throws {
+    func testLocalCatalogModeReturnsOnlyUpstreamModels() async throws {
         let openAI = try entry("OpenAI")
         let configuration = BoneInferenceProviderConfiguration(
             kind: .openAI,
@@ -223,10 +229,10 @@ final class ProviderModelListTests: XCTestCase {
         let sent = await discoverer.lastDiscovery
         XCTAssertEqual(sent?.endpoint, URL(string: "https://api.openai.com/v1/models"))
         XCTAssertEqual(listing.discoveryOutcome, .succeeded)
-        XCTAssertEqual(listing.models.map(\.id), ["gpt-4.1-mini", "gpt-image-1", "gpt-future"])
+        XCTAssertEqual(listing.models.map(\.id), ["gpt-future"])
     }
 
-    func testLocalDiscoveryFailureFallsBackToBuiltInCatalog() async throws {
+    func testDiscoveryFailureDoesNotExposeBuiltInCatalog() async throws {
         let openAI = try entry("OpenAI")
         let configuration = BoneInferenceProviderConfiguration(
             kind: .openAI,
@@ -236,11 +242,11 @@ final class ProviderModelListTests: XCTestCase {
 
         let listing = try await load(openAI, configuration, discoverer: FailingTransportDiscoverer())
 
-        XCTAssertEqual(listing.models.map(\.id), ["gpt-4.1-mini", "gpt-image-1"])
+        XCTAssertTrue(listing.models.isEmpty)
         XCTAssertEqual(listing.discoveryOutcome, .transportFailure(.invalidResponse))
     }
 
-    func testLocalWithoutModelsEndpointReturnsBuiltInWithoutRequest() async throws {
+    func testMissingModelsEndpointReturnsEmptyWithoutRequest() async throws {
         let codingPlan = try entry("VolcengineCodingPlan")
         let configuration = BoneInferenceProviderConfiguration(
             kind: .anthropic,
@@ -253,7 +259,7 @@ final class ProviderModelListTests: XCTestCase {
 
         let sent = await discoverer.lastDiscovery
         XCTAssertNil(sent)
-        XCTAssertFalse(listing.models.isEmpty)
+        XCTAssertTrue(listing.models.isEmpty)
         XCTAssertEqual(listing.discoveryOutcome, .notRequested)
     }
 
@@ -353,7 +359,7 @@ final class ProviderModelListTests: XCTestCase {
         XCTAssertEqual(headers["Authorization"], "Bearer fixture")
         XCTAssertNil(headers["anthropic-version"])
         XCTAssertEqual(listing.discoveryOutcome, .succeeded)
-        XCTAssertEqual(listing.models.map(\.id), ["cogview-4-250304", "glm-5.3"])
+        XCTAssertEqual(listing.models.map(\.id), ["glm-5.3"])
         XCTAssertEqual(listing.models.last?.displayName, "GLM-5.3")
         XCTAssertEqual(listing.models.last?.origins, [.discovery])
     }
@@ -400,7 +406,7 @@ final class ProviderModelListTests: XCTestCase {
         XCTAssertTrue(listing.models.isEmpty)
     }
 
-    func testNonTransportDiscovererErrorFallsBackAsGenericFailure() async throws {
+    func testNonTransportDiscovererErrorReturnsEmptyAndGenericFailure() async throws {
         let openAI = try entry("OpenAI")
         let configuration = BoneInferenceProviderConfiguration(
             kind: .openAI,
@@ -410,7 +416,7 @@ final class ProviderModelListTests: XCTestCase {
 
         let listing = try await load(openAI, configuration, discoverer: UnexpectedFailureDiscoverer())
 
-        XCTAssertEqual(listing.models.map(\.id), ["gpt-4.1-mini", "gpt-image-1"])
+        XCTAssertTrue(listing.models.isEmpty)
         XCTAssertEqual(listing.discoveryOutcome, .failed)
     }
 
@@ -494,7 +500,7 @@ final class ProviderModelListTests: XCTestCase {
         )
     }
 
-    func testListingFallsBackWhenDiscoveryClientGetsHTTPError() async throws {
+    func testListingIsEmptyWhenDiscoveryClientGetsHTTPError() async throws {
         let openAI = try entry("OpenAI")
         let configuration = BoneInferenceProviderConfiguration(
             kind: .openAI,
@@ -509,7 +515,7 @@ final class ProviderModelListTests: XCTestCase {
 
         let listing = try await load(openAI, configuration, discoverer: client)
 
-        XCTAssertEqual(listing.models.map(\.id), ["gpt-4.1-mini", "gpt-image-1"])
+        XCTAssertTrue(listing.models.isEmpty)
         XCTAssertEqual(listing.discoveryOutcome, .transportFailure(.httpStatus(500)))
     }
 }

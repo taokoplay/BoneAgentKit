@@ -18,13 +18,6 @@ struct DemoChatCatalog: Sendable {
         service = BoneInferenceService(catalog: catalog, transport: transport)
     }
 
-    /// Offline projection also works before a model or credential has been entered.
-    func localModels(for settings: DemoLiveChatSettings) throws -> BoneInferenceProviderModelList {
-        let entry = try settings.provider.catalogEntry(in: catalog)
-        let baseURL = DemoLiveChatSettings.connectionURL(settings.baseURL) ?? entry.defaultBaseURL
-        return try BoneInferenceProviderModelList(entry: entry, baseURL: baseURL)
-    }
-
     func modelList(
         for settings: DemoLiveChatSettings,
         apiKey: String
@@ -33,8 +26,7 @@ struct DemoChatCatalog: Sendable {
         let entry = try settings.provider.catalogEntry(in: catalog)
         let configuration = try settings.discoveryConfiguration(apiKey: apiKey)
         let list = try await service.modelList(forProvider: entry.ident, configuration: configuration)
-        // The SDK deliberately converts discovery errors (including cancellation)
-        // into fallback lists. A cancelled UI refresh must never publish that result.
+        // SDK 可能将取消包装成发现失败；离开选择页后不再发布结果。
         try Task.checkCancellation()
         return list
     }
@@ -42,10 +34,7 @@ struct DemoChatCatalog: Sendable {
     static func chatModels(
         in list: BoneInferenceProviderModelList
     ) -> [BoneInferenceProviderModelList.Model] {
-        list.models.filter {
-            $0.catalogModel?.deprecated != true
-                && ($0.capabilities.contains(.chat) || $0.capabilities.isEmpty)
-        }
+        list.models.filter { $0.capabilities.contains(.chat) || $0.capabilities.isEmpty }
     }
 
     func iconData(for provider: DemoChatProvider, scale: Int = 3) throws -> Data {

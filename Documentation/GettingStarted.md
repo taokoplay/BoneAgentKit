@@ -86,7 +86,7 @@ list.models.first?.chatEndpoint
 list.discoveryOutcome
 ```
 
-先请求上游 `/models`，失败或没有可用的 `models` 路径时回退内置目录；服务不保存凭据、不缓存结果。
+仅返回本次上游发现的模型，按发现顺序去重，名称与能力以上游为准，不合并或回退本地目录、缓存。未请求或失败时列表为空，原因保留在 `discoveryOutcome`；未声明发现端点的渠道不猜测地址。服务不保存凭据、不缓存结果。
 完整边界与代理 Transport 注入见 [Provider 接入](ProviderIntegration.md#模型列表与上游地址)。
 
 ## Tool

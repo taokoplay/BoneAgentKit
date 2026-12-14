@@ -11,7 +11,7 @@ struct SDKVisionSettingsView: View {
                     SDKProviderIcon(provider: draft.provider, size: 28)
                     VStack(alignment: .leading, spacing: 4) {
                         Text(draft.provider.title).font(.headline)
-                        Text(draft.modelID).font(.subheadline).foregroundStyle(.secondary)
+                        Text(draft.modelSelectionLabel).font(.subheadline).foregroundStyle(.secondary)
                     }
                 }
                 Picker("视觉估算规则", selection: $draft.visionPolicy) {

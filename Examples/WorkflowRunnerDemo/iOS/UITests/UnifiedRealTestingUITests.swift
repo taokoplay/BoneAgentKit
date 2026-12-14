@@ -141,11 +141,8 @@ final class UnifiedRealTestingUITests: XCTestCase {
         saveKey(app)
     }
     @MainActor private func saveKey(_ app: XCUIApplication) {
-        let key = app.secureTextFields["apiKeyField"]
-        XCTAssertTrue(key.waitForExistence(timeout: 10))
-        reveal(key, app); key.tap(); key.typeText("ui-test-key")
-        app.buttons["saveModelSettings"].tap()
-        XCTAssertTrue(app.navigationBars["模型设置"].waitForNonExistence(timeout: 10))
+        app.selectFixtureModel()
+        app.saveFixtureConnection()
     }
     @MainActor private func openLab(_ app: XCUIApplication) {
         dismissKeyboard(app)

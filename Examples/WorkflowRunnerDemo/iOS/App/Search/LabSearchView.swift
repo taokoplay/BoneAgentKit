@@ -170,7 +170,11 @@ private struct SearchSelectionReviewView: View {
                     .disabled(!workspace.canEdit).accessibilityIdentifier("confirmSearchMaterial")
                 if let error = workspace.errorMessage { Text(error).font(.subheadline).foregroundStyle(.red) }
             } footer: {
-                Text("会追加到现有草稿。稍后点击运行，以上文字和来源才发送给 \(workspace.store.settings.provider.title) / \(workspace.store.settings.modelID)。请确认你愿意发送这些内容。")
+                if workspace.store.settings.modelID.isEmpty {
+                    Text("会追加到现有草稿。选择模型并点击运行后，才会向该模型发送以上文字和来源。")
+                } else {
+                    Text("会追加到现有草稿。稍后点击运行，以上文字和来源才发送给 \(workspace.store.settings.provider.title) / \(workspace.store.settings.modelID)。请确认你愿意发送这些内容。")
+                }
             }
         }
         .navigationTitle("核对搜索材料")

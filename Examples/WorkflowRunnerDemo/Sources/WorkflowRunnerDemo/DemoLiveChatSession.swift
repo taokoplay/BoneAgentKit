@@ -104,8 +104,8 @@ actor DemoLiveChatSession {
         do {
             let settings = try settings.validated()
             let provider = try settings.providerConfiguration(apiKey: apiKey)
-            let model = try DemoChatCatalog().localModels(for: settings).models
-                .first { $0.id == settings.modelID }?.catalogModel
+            // 仅为已经选定的 ID 匹配推理预算与协议元数据，不构造列表或发起发现请求。
+            let model = try settings.provider.catalogEntry().models.first { $0.id == settings.modelID }
             let engines = DemoLiveChatEngines.make(
                 configuration: provider, transport: transport, model: model,
                 imageInputConfiguration: imageInputConfiguration, observer: observer

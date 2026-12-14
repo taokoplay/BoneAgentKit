@@ -13,6 +13,7 @@ struct SearchEntryRecoveryTests {
         #expect(prepared.preferredChannel == initial.preferredChannel && prepared.browserEngine == initial.browserEngine)
         #expect(prepared.preparedForAutomaticToolSelection() == prepared)
         var settings = DemoLiveChatSettings(); settings.search = prepared
+        settings.modelID = "fixture-model"
         let plan = DemoLabToolPlan(groups: [.webSearch])
         #expect(plan.requirements(settings: settings, hasModelKey: true, hasSearchKey: false,
                                   hasDeepSeekSearchKey: false).isEmpty)

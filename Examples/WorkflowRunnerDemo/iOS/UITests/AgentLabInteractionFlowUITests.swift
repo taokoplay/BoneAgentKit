@@ -234,10 +234,8 @@ final class AgentLabInteractionFlowUITests: XCTestCase {
         app.buttons["toolPreset_\(name)"].tap()
     }
     @MainActor private func saveModelKey(_ app: XCUIApplication) {
-        let key = app.secureTextFields["apiKeyField"]
-        XCTAssertTrue(key.waitForExistence(timeout: 10)); key.tap(); key.typeText("ui-test-key")
-        app.buttons["saveModelSettings"].tap()
-        XCTAssertTrue(app.navigationBars["模型设置"].waitForNonExistence(timeout: 10))
+        app.selectFixtureModel()
+        app.saveFixtureConnection()
     }
     @MainActor private func fillNetwork(_ app: XCUIApplication) {
         let hosts = app.descendants(matching: .any).matching(identifier: "webAllowedHostsField").firstMatch

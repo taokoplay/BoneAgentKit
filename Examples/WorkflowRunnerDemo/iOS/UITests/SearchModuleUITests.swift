@@ -74,11 +74,8 @@ final class SearchModuleUITests: XCTestCase {
         app.launch()
         app.buttons["modelSettings"].tap()
         app.buttons["sharedModelSettings"].tap()
-        let key = app.secureTextFields["apiKeyField"]
-        XCTAssertTrue(key.waitForExistence(timeout: 10))
-        key.tap(); key.typeText("ui-test-key")
-        app.buttons["saveModelSettings"].tap()
-        XCTAssertTrue(app.navigationBars["模型设置"].waitForNonExistence(timeout: 10))
+        app.selectFixtureModel()
+        app.saveFixtureConnection()
         let input = any("chatInput", app)
         XCTAssertEqual(input.value as? String, "今天桐乡温度")
         let action = app.buttons["chatBaiduAnswer"]
@@ -117,11 +114,8 @@ final class SearchModuleUITests: XCTestCase {
         app.launchArguments = ["--live-chat-ui-test", "--baidu-answer-ui-test", "--baidu-recovery-ui-test"]
         app.launch()
         app.buttons["modelSettings"].tap(); app.buttons["sharedModelSettings"].tap()
-        let key = app.secureTextFields["apiKeyField"]
-        XCTAssertTrue(key.waitForExistence(timeout: 10))
-        key.tap(); key.typeText("ui-test-minimax-key")
-        app.buttons["saveModelSettings"].tap()
-        XCTAssertTrue(app.navigationBars["模型设置"].waitForNonExistence(timeout: 10))
+        app.selectFixtureModel(apiKey: "ui-test-minimax-key")
+        app.saveFixtureConnection()
         XCTAssertTrue(app.buttons["connectionSettings"].label.contains("MiniMax"))
         app.buttons["sendMessage"].tap()
         let retry = app.buttons["chatToolFailureBaiduAnswer"]

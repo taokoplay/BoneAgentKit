@@ -113,13 +113,13 @@
 
 ## 模型列表与上游地址
 
-- 新增 `BoneInferenceProviderModelList`：单 Provider 的只读模型列表，合并内置声明与上游发现结果并标记来源（`catalog` / `discovery`）、能力与 `chatEndpoint`；`discoveryOutcome` 披露 `notRequested` / `succeeded` / `transportFailure` / `failed`。
-- 模型获取只有一个公开入口 `BoneInferenceService.modelList(forProvider:configuration:)`，先请求上游、失败回退内置；`BoneInferenceProviderModelListLoader`、`BoneInferenceModelDiscoveryClient`、`BoneInferenceModelDiscovering` 为 internal。旧 `BoneInferenceRawModelListRequest` 已移除，`discoverAgnesModels()`、`discover(using:)`、`fetchRaw(_:)` 不再公开。代理与自定义网络通过 `BoneInferenceService` 初始化器的 `transport` 注入。
+- 新增 `BoneInferenceProviderModelList`：单 Provider 的只读模型列表，仅包含本次上游发现结果，按发现顺序去重，名称与能力以上游为准，来源为 `discovery`，并提供 `chatEndpoint`；不合并或回退本地目录、缓存。`discoveryOutcome` 披露 `notRequested` / `succeeded` / `transportFailure` / `failed`。
+- 模型获取只有一个公开入口 `BoneInferenceService.modelList(forProvider:configuration:)`，未请求或失败时返回空列表并保留 `discoveryOutcome`；`BoneInferenceProviderModelListLoader`、`BoneInferenceModelDiscoveryClient`、`BoneInferenceModelDiscovering` 为 internal。旧 `BoneInferenceRawModelListRequest` 已移除，`discoverAgnesModels()`、`discover(using:)`、`fetchRaw(_:)` 不再公开。代理与自定义网络通过 `BoneInferenceService` 初始化器的 `transport` 注入。
 - 新增 `BoneInferenceProviderCatalog.Entry.resolvedEndpoint(operation:modelID:overrideBaseURL:)` 与 `BoneInferenceEndpointSecurity.resolvedURL(baseURL:endpoint:)`：复用请求层同一套路径拼接、去重与 `{model}` 替换规则，只做只读投影，不校验传输安全策略、不发请求。
 - 上游网络、HTTP 状态与解析失败不再从列表入口抛出，避免设置界面因离线无法展示；未知 Provider ident、基址或操作路径非法等调用方配置错误仍抛出。`manual` 目录始终返回空列表，不请求上游。
-- 模型发现端点优先按当前 `baseURL` 解析 `apiPaths.models`，目录 `modelDiscovery.endpoint` 仅作绝对回退。`resolvedEndpoint` 新增 `{origin}` 占位符（仅取基址 scheme/host/port）；内置目录已为主要渠道声明 `models` 路径，并提升到 `catalogVersion = 10`。
+- 模型发现端点优先按当前 `baseURL` 解析 `apiPaths.models`，目录 `modelDiscovery.endpoint` 仅作绝对回退；未声明端点的渠道不猜测地址，兼容网关仍允许同站路径 fallback。`resolvedEndpoint` 新增 `{origin}` 占位符（仅取基址 scheme/host/port）。
 - 兼容网关在 HTTP 200 内返回 `success: false` 时按业务错误码映射为 `invalidCredential` / `httpStatus`，避免把过期令牌误报为响应解析失败。
-- 发现结果的能力字段仍为空集：列表只证明模型 ID 可见，能力与 token 限制必须来自目录声明或 Host 证据。
+- 列表名称与能力只取上游声明；未提供的能力保持未知，不按名称或本地目录补齐。上游声明不等于执行验证；本地目录仍可为已选 ID 提供容量、协议元数据，但不提供候选模型。
 - `BoneInferenceService` 聚合目录查询、模型列表与端点解析。公开构造器为 `init(catalog:transport:)`，随包目录入口为 `bundled(transport:)`；发现客户端与加载器由服务内部创建，不作为公开注入入口。服务不保存凭据、不缓存发现结果。
 
 ## 模型元数据与思考配置

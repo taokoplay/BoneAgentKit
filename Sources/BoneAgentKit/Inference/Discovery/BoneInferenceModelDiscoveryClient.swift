@@ -140,6 +140,8 @@ struct BoneInferenceModelDiscoveryClient: BoneInferenceModelDiscovering, Sendabl
             allowsAnonymous: compatible != nil
         )
         if compatible == .anthropic { request.setValue(nil, forHTTPHeaderField: "Authorization") }
+        // 列表随当前账号权限变化，刷新时不得复用本机缓存的旧响应。
+        request.cachePolicy = .reloadIgnoringLocalCacheData
         let timeout = compatible == nil ? Self.maximumTimeout : Self.compatibleTimeout
         request.timeoutInterval = min(request.timeoutInterval, timeout)
         return request

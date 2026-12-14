@@ -1,9 +1,6 @@
 import Foundation
 
-/// 获取单个 Provider 的模型列表：先请求上游，失败时回退目录内置模型。
-///
-/// 加载器是持有请求配置与可选 discoverer 的实例，避免把网络 I/O 挂在纯数据值类型上；
-/// 只读缓存展示可直接构造 `BoneInferenceProviderModelList`，不经过本类型。
+/// 获取单个 Provider 的上游模型列表，不读取目录中的模型声明。
 struct BoneInferenceProviderModelListLoader: Sendable {
     private let configuration: BoneInferenceProviderConfiguration
     private let discoverer: (any BoneInferenceModelDiscovering)?
@@ -16,10 +13,7 @@ struct BoneInferenceProviderModelListLoader: Sendable {
         self.discoverer = discoverer
     }
 
-    /// 先请求上游模型列表，失败时回退到目录内置模型。
-    ///
-    /// 只有目录基址或操作路径非法这类调用方配置错误会抛出；上游网络、HTTP 状态和
-    /// 响应解析失败都转换为 `discoveryOutcome`，不中断列表展示。
+    /// 没有可用发现端点或上游请求失败时返回空列表，通过 `discoveryOutcome` 区分原因。
     func load(
         for entry: BoneInferenceProviderCatalog.Entry
     ) async throws -> BoneInferenceProviderModelList {
@@ -52,11 +46,7 @@ struct BoneInferenceProviderModelListLoader: Sendable {
             } else {
                 outcome = .failed
             }
-            Self.logFailure(
-                provider: entry.ident,
-                outcome: outcome,
-                fallbackCount: entry.models.count
-            )
+            Self.logFailure(provider: entry.ident, outcome: outcome)
             return try BoneInferenceProviderModelList(
                 entry: entry,
                 baseURL: configuration.baseURL,
@@ -68,8 +58,7 @@ struct BoneInferenceProviderModelListLoader: Sendable {
     /// 上游失败时输出一行安全控制台日志；不包含 URL、Header、凭据或响应正文。
     private static func logFailure(
         provider: String,
-        outcome: BoneInferenceProviderModelList.DiscoveryOutcome,
-        fallbackCount: Int
+        outcome: BoneInferenceProviderModelList.DiscoveryOutcome
     ) {
         let reason: String
         switch outcome {
@@ -80,7 +69,7 @@ struct BoneInferenceProviderModelListLoader: Sendable {
         case .notRequested, .succeeded:
             reason = "unknown"
         }
-        print("[BoneInference] model list upstream failed provider=\(provider) reason=\(reason) fallback=\(fallbackCount)")
+        print("[BoneInference] model list upstream failed provider=\(provider) reason=\(reason)")
     }
 
     /// 优先按当前 base 解析 `apiPaths.models`；没有该路径时使用目录声明的绝对发现端点。

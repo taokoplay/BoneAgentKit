@@ -42,13 +42,6 @@ struct DemoChatProvider: RawRepresentable, Codable, Hashable, CaseIterable, Iden
     var isCompatibleGateway: Bool {
         catalogIdent == "OpenAICompatible" || catalogIdent == "AnthropicCompatible"
     }
-    var usesAccountModelList: Bool {
-        isCompatibleGateway || catalogIdent == "Zhipu" || catalogIdent == "ZhipuCodingPlan"
-    }
-    var defaultModelID: String {
-        guard !usesAccountModelList else { return "" }
-        return entry?.models.first { !$0.deprecated && $0.capabilities.contains(.chat) }?.id ?? ""
-    }
     var isLegacyOpenAIConnection: Bool { rawValue == "deepSeek" }
     // These inert display fallbacks never authorize a connection: configuration
     // creation first requires a known catalog entry.
@@ -129,7 +122,10 @@ enum DemoChatConfigurationError: Error, Equatable, Sendable {
 struct DemoLiveChatSettings: Codable, Equatable, Sendable {
     var provider: DemoChatProvider = .deepSeek
     var baseURL = DemoChatProvider.deepSeek.defaultBaseURL
-    var modelID = DemoChatProvider.deepSeek.defaultModelID
+    /// 只保存用户选中或手填的型号，未选择时不从本地目录推断。
+    var modelID = ""
+    /// 仅用于界面摘要，未选时的提示不参与存储、模型发现或推理。
+    var modelSelectionLabel: String { modelID.isEmpty ? "未选择模型" : modelID }
     var usesFullEndpointURL = false
     /// 业务角色预设；默认自定义以保持旧版本行为。
     var promptPreset: DemoPromptPreset = .custom
@@ -194,7 +190,7 @@ struct DemoLiveChatSettings: Codable, Equatable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         provider = try c.decodeIfPresent(DemoChatProvider.self, forKey: .provider) ?? provider
         baseURL = try c.decodeIfPresent(String.self, forKey: .baseURL) ?? provider.defaultBaseURL
-        modelID = try c.decodeIfPresent(String.self, forKey: .modelID) ?? provider.defaultModelID
+        modelID = try c.decodeIfPresent(String.self, forKey: .modelID) ?? ""
         usesFullEndpointURL = try c.decodeIfPresent(Bool.self, forKey: .usesFullEndpointURL) ?? false
         promptPreset = try c.decodeIfPresent(DemoPromptPreset.self, forKey: .promptPreset) ?? .custom
         systemPrompt = try c.decodeIfPresent(String.self, forKey: .systemPrompt) ?? systemPrompt
@@ -272,7 +268,7 @@ struct DemoLiveChatSettings: Codable, Equatable, Sendable {
     mutating func selectProvider(_ provider: DemoChatProvider) {
         self.provider = provider
         baseURL = provider.defaultBaseURL
-        modelID = provider.defaultModelID
+        modelID = ""
         usesFullEndpointURL = false
         resetVisionBinding()
     }
@@ -292,11 +288,17 @@ struct DemoLiveChatSettings: Codable, Equatable, Sendable {
     }
 
     func validated() throws -> Self {
+        try validatedPreferences(requiresModel: true)
+    }
+
+    /// 校验并返回规范化偏好；独立设置可在选择模型前保存，推理和模型连接保存仍须传入 true。
+    func validatedPreferences(requiresModel: Bool = false) throws -> Self {
         var copy = self
         let (_, url) = try connectionValues()
         copy.baseURL = url.absoluteString
         copy.modelID = modelID.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !copy.modelID.isEmpty, copy.modelID.utf8.count <= 256,
+        guard (!requiresModel && visionPolicy == .disabled) || !copy.modelID.isEmpty,
+              copy.modelID.utf8.count <= 256,
               !copy.modelID.contains(where: { $0.isNewline }) else { throw DemoChatConfigurationError.missingModel }
         let capacity = copy.modelCapacity
         guard maximumOutputTokens >= 128, maximumOutputTokens <= capacity.selectableOutputMaximum else {
@@ -359,7 +361,7 @@ struct DemoLiveChatSettings: Codable, Equatable, Sendable {
         return try makeConfiguration(apiKey: apiKey, allowsAnonymous: provider.isCompatibleGateway)
     }
 
-    /// Shared with offline catalog projection; invalid overrides may use catalog defaults there.
+    /// 模型发现和对话共用同一地址校验，非法地址不得改用其他站点。
     static func connectionURL(_ value: String) -> URL? {
         let address = value.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let components = URLComponents(string: address),

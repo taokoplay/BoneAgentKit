@@ -27,7 +27,7 @@ struct StructuredOutputLabView: View {
                 Label(store.isUITesting ? "UI 测试替身 · 未联网" : "使用当前模型 · 点击运行后发送", systemImage: "curlybraces")
                     .font(.subheadline.weight(.medium))
                     .accessibilityIdentifier("structuredOutputMode")
-                Text("下次运行：\(store.settings.modelID)")
+                Text("下次运行：\(store.settings.modelSelectionLabel)")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)

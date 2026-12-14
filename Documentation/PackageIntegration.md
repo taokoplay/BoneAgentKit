@@ -17,9 +17,9 @@ Git Tag 是 SwiftPM 依赖解析的版本事实源。`BoneAgentKitVersion.curren
 
 ## 从 0.2.0-alpha.31 迁移到 0.3.0-alpha.1
 
-将 SwiftPM 精确版本更新为 `0.3.0-alpha.1` 并重新解析依赖。本版新增兼容网关模型发现、统一模型列表入口的匿名回退，以及可选的有界 Agent 观察流。默认 `BoneAgent.run`、既有事件入口、工具调用和持久化格式保持兼容。
+将 SwiftPM 精确版本更新为 `0.3.0-alpha.1` 并重新解析依赖。本版新增兼容网关模型发现、模型列表匿名读取与同站路径 fallback，以及可选的有界 Agent 观察流。默认 `BoneAgent.run`、既有事件入口、工具调用和持久化格式保持兼容。
 
-- `BoneInferenceService.modelList(forProvider:configuration:)` 现在覆盖 OpenAI-compatible 和 Anthropic-compatible 模型目录，支持当前基址下的模型路径解析、匿名列表和失败回退。模型能力与 Token 限制仍需由目录或 Host 证据提供。
+- `BoneInferenceService.modelList(forProvider:configuration:)` 覆盖 OpenAI-compatible 和 Anthropic-compatible 模型列表，支持当前基址下的声明路径、匿名读取及兼容网关同站路径 fallback。候选仅来自本次上游、按发现顺序去重，名称与能力以上游为准；未请求或失败时为空并保留 `discoveryOutcome`，不合并或回退本地目录、缓存。未声明发现端点的渠道不猜测地址；本地目录仍可为 Provider 配置及已选 ID 提供容量、协议元数据，执行能力仍需 Host 证据验证。
 - `BoneAgent.runObservedEvents` 提供带 `runID` 和本流 `sequence` 的观察信封。使用有界流控 Engine 时，队列、单事件载荷和取消均有明确预算。自定义 Engine 需要实现对应的流控协议才能获得端到端背压。
 - 真实 Provider、生产 Host、跨进程持久化、最低 Swift 5.9 工具链、iOS 真机和 RSS 性能仍需接入方单独验收。
 

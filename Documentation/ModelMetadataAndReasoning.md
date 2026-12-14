@@ -8,7 +8,7 @@
 2. **Host 执行 profile**：`BoneModelCapabilityProfile` 和 `BoneInferenceReasoningProfile` 由 Host 针对确切渠道、模型、协议、端点和已验证 mapper 注入。外部目录的 `reasoning=true`、`tool_call=true` 或 `structured_output=true` 不会自动授予 SDK 的运行能力。
 3. **本次请求**：`BoneInferenceGenerationOptions.reasoning` 通过 `selection` 表达沿用 Provider 默认、关闭思考或选择统一等级；具体 effort/budget 由 profile 映射。`nil` 保持 Provider 默认行为；显式非法组合在 Transport 之前失败。
 
-因此，目录可以帮助 UI 展示和 Host 选择候选，但不能替代供应商文档、网关契约、Provider Smoke 或真实端点验证。
+因此，本地目录用于 Provider 配置和已选模型 ID 的容量、协议元数据，不作为 `BoneInferenceService.modelList` 或 Demo 的候选来源，也不能替代供应商文档、网关契约、Provider Smoke 或真实端点验证。候选仅来自本次上游发现，名称与能力不由本地目录补齐。
 
 ## 模型目录来源与展开规则
 

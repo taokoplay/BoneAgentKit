@@ -90,6 +90,7 @@ struct SearchModuleTests {
 
     @Test func baiduWebToolPlanNeedsTheServiceButDoesNotNeedSearchCredentials() {
         var settings = DemoLiveChatSettings()
+        settings.modelID = "fixture-model"
         settings.search = searchConfig(.baiduWeb)
         #expect(!settings.enablesWebSearch && !DemoLabToolPlan(settings: settings).groups.contains(.webSearch))
         let plan = DemoLabToolPlan(groups: [.webSearch])
@@ -121,6 +122,7 @@ struct SearchModuleTests {
 
     @Test func readinessUsesTheSelectedProvidersCredential() throws {
         var settings = DemoLiveChatSettings()
+        settings.modelID = "fixture-model"
         var config = settings.search
         config.deepSeekEnabled = true; config.automaticChannel = .deepSeek
         settings.search = config

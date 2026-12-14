@@ -37,7 +37,7 @@ final class LiveChatSettingsStore {
             ? "com.taokoplay.BoneAgentLab.ChatUITests" : "com.taokoplay.BoneAgentLab.LiveChat")
         if let data = defaults.data(forKey: preferenceKey),
            let saved = try? JSONDecoder().decode(DemoLiveChatSettings.self, from: data),
-           let valid = try? saved.validated() { settings = valid }
+           let valid = try? saved.validatedPreferences() { settings = valid }
         #if DEBUG
         if isUITesting && ProcessInfo.processInfo.arguments.contains("--baidu-recovery-ui-test") {
             settings.selectProvider(.init(rawValue: "MiniMax"))
@@ -65,7 +65,7 @@ final class LiveChatSettingsStore {
         return proposed.search.automaticChannel == .deepSeek ? try deepSeekSearchKey() : try searchKey()
     }
     func refreshCredentialAvailability() {
-        hasKey = (try? credentials.load(account: settings.credentialAccount))?.isEmpty == false
+        hasKey = !settings.modelID.isEmpty && (try? credentials.load(account: settings.credentialAccount))?.isEmpty == false
         hasSearchKey = (try? credentials.load(account: searchAccount))?.isEmpty == false
         hasDeepSeekSearchKey = (try? credentials.load(account: deepSeekSearchAccount))?.isEmpty == false
     }
@@ -115,28 +115,28 @@ final class LiveChatSettingsStore {
         var proposed = settings
         proposed.systemPrompt = text
         proposed.promptPreset = promptPreset
-        try persist(proposed.validated())
+        try persist(proposed.validatedPreferences())
     }
 
     /// Explicit response-length choice. Does not read/write credentials or dispatch a request.
     func saveReplyLimit(_ tokens: Int) throws {
         var proposed = settings
         proposed.maximumOutputTokens = tokens
-        try persist(proposed.validated())
+        try persist(proposed.validatedPreferences())
     }
 
     /// Explicit user action; saves only the displayed output/window recommendation.
     func saveRecommendedModelCapacity() throws {
         var proposed = settings
         proposed.useRecommendedModelCapacity()
-        try persist(proposed.validated())
+        try persist(proposed.validatedPreferences())
     }
 
     /// A task action selects the public-page route without touching any credential or tool selection.
     func selectBaiduWebSearchForTask() throws {
         var proposed = settings
         proposed.search = proposed.search.selectingBaiduWebForTask()
-        try persist(proposed.validated())
+        try persist(proposed.validatedPreferences())
     }
 
     /// Called only after the user selects the search tool; never reads or writes credentials.
@@ -146,7 +146,7 @@ final class LiveChatSettingsStore {
         guard prepared != settings.search else { return false }
         var proposed = settings
         proposed.search = prepared
-        try persist(proposed.validated())
+        try persist(proposed.validatedPreferences())
         return true
     }
 
@@ -164,7 +164,7 @@ final class LiveChatSettingsStore {
         if !configuration.automaticEnabled || (configuration.automaticChannel.requiresAPIKey && activeKey.isEmpty) {
             proposed.enablesWebSearch = false
         }
-        let valid = try proposed.validated()
+        let valid = try proposed.validatedPreferences()
         if !valid.webHostNames.isEmpty { _ = try BoneWebHostPolicy(allowedHosts: valid.webHostNames) }
         let encoded = try JSONEncoder().encode(valid)
         let previous = try searchKey()
@@ -194,7 +194,7 @@ final class LiveChatSettingsStore {
         proposed.webAllowedHosts = allowedHosts
         if proposed.webHostNames.isEmpty { proposed.enablesWebFetch = false }
         if search.isEmpty { proposed.enablesWebSearch = false }
-        let valid = try proposed.validated()
+        let valid = try proposed.validatedPreferences()
         if !valid.webHostNames.isEmpty { _ = try BoneWebHostPolicy(allowedHosts: valid.webHostNames) }
         let encoded = try JSONEncoder().encode(valid)
         let previous = try searchKey()

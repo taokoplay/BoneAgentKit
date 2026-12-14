@@ -187,9 +187,9 @@ Host 接入步骤、旧数据与回滚策略见 [Workflow Host 迁移与发布�
 
 本轮版本为 `0.3.0-alpha.1`，准备在 `main` 当前候选提交上创建 annotated tag，并同步推送远端 `main` 与该 tag。不创建 GitHub Release 页面，不改写既有 tag。最终版本提交 SHA 由本地 tag 解引用和推送后的远端 tag 解引用共同核验。
 
-- 纳入 Provider-compatible 模型发现、OpenAI/Anthropic 兼容目录解析、模型路径 fallback、匿名列表读取和目录失败回退。
+- 纳入 Provider-compatible 模型发现、OpenAI/Anthropic 兼容目录解析、同站模型路径 fallback 和匿名列表读取。候选仅来自本次上游、按发现顺序去重，名称与能力以上游为准；未请求或失败时为空并保留 `discoveryOutcome`，不合并或回退本地目录、缓存。
 - 纳入 `BoneAgent.runObservedEvents`、有界事件队列、FIFO 背压、取消唤醒、完成结果独立收口，以及 OpenAI、Anthropic、Gemini 的统一流控接入。
-- WorkflowRunnerDemo 已接入模型列表、`--bounded-stream` 离线契约验证、资源工具装配和可恢复 Agent Session。iOS Demo 已保留文件预览、PDF 布局、OCR、Office、二进制和模型目录入口。
+- WorkflowRunnerDemo 已接入模型列表、`--bounded-stream` 离线契约验证、资源工具装配和可恢复 Agent Session。iOS Demo 模型列表在所有渠道新建或切换时不预选，打开有效列表自动请求，失败清空候选，可手填或保留已保存的 ID；未声明发现端点时不猜测地址。本地目录仅提供 Provider 配置及已选 ID 的容量、协议元数据。文件预览、PDF 布局、OCR、Office、二进制入口保留。
 - 已有 SDK 全量测试 838 项通过，WorkflowRunnerDemo 全量测试 243 项通过，Provider/Streaming 定向测试 58 项通过，公开文档检查与 `git diff --check` 通过。当前发布前会重新执行可运行检查。
 - 真实 Provider、生产 Host 持久层、跨进程和重启恢复、最低 Swift 5.9、iOS 真机、长响应并发 RSS、旧式 Office 和密码解密仍未关闭。本 tag 是预发布，不声明生产准入。
 - `.pi/`、`.proma/`、`bone-media/`、`.omx/`、`.bone-project-wiki/`、嵌套 Xcode 工程和其他未跟踪工作区产物不纳入发布提交。
