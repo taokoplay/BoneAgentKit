@@ -51,6 +51,8 @@ actor DemoLiveChatSession {
     static let maximumRunSeconds: TimeInterval = 120
 
     private let conversation: BoneAgentConversation
+    /// 用于读取失败推理步骤已预留的实际输出上限。
+    private let agent: BoneAgent
     private let progress: DemoLiveChatProgress
     private let textResources: DemoTextResourceStore?
     private let fileResources: DemoFileResourceStore?
@@ -65,13 +67,14 @@ actor DemoLiveChatSession {
     private var failure: DemoLiveChatFailure?
 
     private init(
-        conversation: BoneAgentConversation, progress: DemoLiveChatProgress,
+        conversation: BoneAgentConversation, agent: BoneAgent, progress: DemoLiveChatProgress,
         textResources: DemoTextResourceStore?, fileResources: DemoFileResourceStore?,
         resourceAccess: DemoTextResourceAccess, fileResourceAccess: DemoFileResourceAccess,
         effects: DemoToolEffectStore,
         networkScope: DemoNetworkConsent.Scope, maximumReplyTokens: Int
     ) {
         self.conversation = conversation
+        self.agent = agent
         self.progress = progress
         self.textResources = textResources
         self.fileResources = fileResources
@@ -99,7 +102,8 @@ actor DemoLiveChatSession {
         browserSearch: DemoBrowserSearchHandler? = nil,
         appleTools: DemoAppleToolHandlers = .unavailable,
         restoredResourceReferences: [BoneToolTextResourceReference] = [],
-        restoredFileResourceReferences: [BoneFileResourceReference] = []
+        restoredFileResourceReferences: [BoneFileResourceReference] = [],
+        confirmOutputRecovery: (@Sendable (Int, Int) async throws -> Bool)? = nil
     ) async throws -> DemoLiveChatSession {
         do {
             let settings = try settings.validated()
@@ -134,6 +138,12 @@ actor DemoLiveChatSession {
             let effects = DemoToolEffectStore()
             let webPolicy = settings.enablesWebFetch ? try BoneWebHostPolicy(allowedHosts: settings.webHostNames) : nil
             let contextManagement = try Self.contextManagement(settings: settings, engine: engines.raw, observer: observer)
+            // 仅在 Host 提供确认入口时装配一次性恢复，实际额度还受当前模型和请求窗口约束。
+            let recovery = try confirmOutputRecovery.map { confirm in
+                BoneAgentOutputTruncationRecovery(maximumOutputTokens: 4_096,
+                    contextBudget: try settings.modelCapacity.contextBudget(hostTokens: settings.contextWindowTokens),
+                    confirm: confirm)
+            }
             let budget = try BoneRunBudget(
                 // Summary calls share the SDK byte/time/cost meter; main steps stay capped at six.
                 maximumInferenceCalls: Self.maximumInferenceSteps + (settings.managesContext && settings.summarizesContext ? 1 : 0),
@@ -163,7 +173,8 @@ actor DemoLiveChatSession {
                 inferenceMode: settings.usesStreaming ? .bufferedStreaming(.init(maximumBytes: settings.streamByteLimit)) : .nonStreaming,
                 contextManagement: contextManagement,
                 statusSink: .init { await observer(.status($0)) },
-                tokenSink: .init { await observer(.tokens($0)) }
+                tokenSink: .init { await observer(.tokens($0)) },
+                outputTruncationRecovery: recovery
             )
             let agent = BoneAgent(
                 inferenceEngine: engines.observed,
@@ -212,7 +223,7 @@ actor DemoLiveChatSession {
                     promptProfile: settings.promptProfile
                 )
             }
-            return DemoLiveChatSession(conversation: conversation, progress: progress, textResources: resourceStore,
+            return DemoLiveChatSession(conversation: conversation, agent: agent, progress: progress, textResources: resourceStore,
                 fileResources: fileResources, resourceAccess: resourceAccess, fileResourceAccess: fileResourceAccess, effects: effects, networkScope: .init(settings: settings), maximumReplyTokens: settings.maximumOutputTokens)
         } catch {
             throw Self.safeFailure(for: error, diagnostic: nil)
@@ -267,11 +278,15 @@ actor DemoLiveChatSession {
             return DemoLiveChatReply(text: reply, steps: result.steps, toolCalls: await progress.toolCalls,
                                      calculatorValues: await progress.calculatorValues)
         } catch {
-            let safe = Self.safeFailure(for: error, diagnostic: await progress.diagnostic)
+            let diagnostic = await progress.diagnostic
+            let safe = Self.safeFailure(for: error, diagnostic: diagnostic)
             if safe == .toolFailed { await progress.finalizeToolFailure(error) }
             networkConfirmations += await effects.endRun(id: consentRunID)
+            // 截断可能发生在提高上限后，优先记录该步真实请求预留的输出额度。
+            let reportedReplyLimit = diagnostic == .outputTruncated
+                ? (await agent.currentTokens?.context?.reservedOutputTokens ?? maximumReplyTokens) : maximumReplyTokens
             lastRunFailure = await progress.failureRecord(error: error, failure: safe,
-                networkConfirmations: networkConfirmations, maximumReplyTokens: maximumReplyTokens)
+                networkConfirmations: networkConfirmations, maximumReplyTokens: reportedReplyLimit)
             failure = failure ?? safe
             throw safe
         }

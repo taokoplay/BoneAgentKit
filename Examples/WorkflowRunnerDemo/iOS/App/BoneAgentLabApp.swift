@@ -23,6 +23,11 @@ struct BoneAgentLabApp: App {
         if testing && ProcessInfo.processInfo.arguments.contains("--run-authorized-public-baidu-diagnostic") {
             workspace.selectedTab = .chat; workspace.labPath = []
         }
+        // 真机验收启动参数，打开并运行同一个离线对照页面。
+        if ProcessInfo.processInfo.arguments.contains("--run-resource-compaction-comparison") {
+            workspace.selectedTab = .laboratory
+            workspace.labPath = [.resourceCompactionComparison]
+        }
         #endif
         _workspace = State(initialValue: workspace)
     }
@@ -112,6 +117,12 @@ struct BoneAgentLabApp: App {
             TextResourceLabView(canUseInTask: workspace.canEdit, onUseInTask: { name, text in
                 await workspace.useResource(name: name, text: text)
             })
+        case .resourceCompactionComparison:
+            #if DEBUG
+            ResourceCompactionComparisonView(runOnOpen: ProcessInfo.processInfo.arguments.contains("--run-resource-compaction-comparison"))
+            #else
+            ResourceCompactionComparisonView()
+            #endif
         case .localModels:
             LocalModelLabView()
         case .validationResult:

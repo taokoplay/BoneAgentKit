@@ -52,22 +52,25 @@ final class BoneBuiltInToolsUITests: XCTestCase {
         let app = launch()
         configure(in: app, research: true)
         send("tool-test:fetch", in: app)
-        XCTAssertTrue(app.buttons["toolAuthorizationAllow"].waitForExistence(timeout: 15))
+        assertNetworkPrompt(in: app, target: "https://example.com/article")
         capture("tools-web-authorization", app: app)
         app.buttons["toolAuthorizationAllow"].tap()
         assertCompleted(in: app)
         freshConversation(in: app)
         send("tool-test:search", in: app)
-        XCTAssertTrue(app.buttons["toolAuthorizationAllow"].waitForExistence(timeout: 15))
+        assertNetworkPrompt(in: app, target: "BoneAgentKit SDK")
         capture("tools-search-authorization", app: app)
         app.buttons["toolAuthorizationAllow"].tap()
         assertCompleted(in: app)
         freshConversation(in: app)
         send("tool-test:fetch", in: app)
-        XCTAssertTrue(app.buttons["toolAuthorizationDeny"].waitForExistence(timeout: 15))
+        assertNetworkPrompt(in: app, target: "https://example.com/article")
         app.buttons["toolAuthorizationDeny"].tap()
         XCTAssertTrue(app.buttons["restartChat"].waitForExistence(timeout: 15))
+        // 区分主动拒绝与其他也会要求重开对话的错误。
+        XCTAssertTrue(app.staticTexts["chatToolFailureDetail"].label.contains("未获得执行许可"))
         XCTAssertFalse(app.staticTexts["assistantMessage"].exists)
+        capture("tools-web-denied", app: app)
     }
 
     @MainActor
@@ -90,11 +93,7 @@ final class BoneBuiltInToolsUITests: XCTestCase {
         reveal(fetch, in: app); fetch.tap()
         let setup = app.buttons["labToolSetup_webFetch"]
         reveal(setup, in: app); setup.tap()
-        let hosts = app.descendants(matching: .any).matching(identifier: "webAllowedHostsField").firstMatch
-        reveal(hosts, in: app); hosts.tap(); hosts.typeText("example.com")
-        app.buttons["dismissToolSettingsKeyboard"].tap()
-        app.buttons["saveNetworkSettings"].tap()
-        XCTAssertTrue(app.navigationBars["搜索设置"].waitForNonExistence(timeout: 10))
+        saveAllowedHost(in: app)
         let result = app.buttons["labViewResult"]
         reveal(result, in: app); result.tap()
         send("tool-test:blocked-fetch", in: app)
@@ -150,9 +149,12 @@ final class BoneBuiltInToolsUITests: XCTestCase {
     @MainActor
     private func selectPreset(_ id: String, in app: XCUIApplication) {
         let menu = app.buttons["toolPresetMenu"]
-        reveal(menu, in: app, upwards: false)
+        reveal(menu, in: app)
         menu.tap()
-        app.buttons["toolPreset_\(id)"].tap()
+        // 等待系统菜单展开后按唯一标识选择预设。
+        let preset = app.buttons["toolPreset_\(id)"]
+        XCTAssertTrue(preset.waitForExistence(timeout: 5), "工具预设未出现：\(id)")
+        preset.tap()
     }
 
     @MainActor
@@ -163,22 +165,64 @@ final class BoneBuiltInToolsUITests: XCTestCase {
             let setup = app.buttons["labToolSetup_webFetch"]
             reveal(setup, in: app)
             setup.tap()
-            let hosts = app.descendants(matching: .any).matching(identifier: "webAllowedHostsField").firstMatch
-            reveal(hosts, in: app)
-            hosts.tap(); hosts.typeText("example.com")
-            app.buttons["dismissToolSettingsKeyboard"].tap()
+            // 选择研究预设时可能已准备百度通道；显式启用并选中离线 Brave 替身。
+            let brave = app.switches["braveSearchChannelToggle"].firstMatch
+            reveal(brave, in: app)
+            if brave.value as? String != "1" {
+                // SwiftUI 可能把整行暴露为 Switch，按当前边框点击尾部开关中心。
+                let frame = brave.frame
+                app.coordinate(withNormalizedOffset: .zero).withOffset(
+                    CGVector(dx: frame.maxX - min(30, frame.width / 2), dy: frame.midY)
+                ).tap()
+            }
+            expectation(for: NSPredicate(format: "value == '1'"), evaluatedWith: brave)
+            waitForExpectations(timeout: 5)
+            // 仅为测试替身提供假凭据，不读取用户的搜索账户。
             let key = app.secureTextFields["searchAPIKeyField"]
             reveal(key, in: app)
             key.tap(); key.typeText("ui-test-search-key")
             app.buttons["dismissToolSettingsKeyboard"].tap()
-            app.buttons["saveNetworkSettings"].tap()
-            XCTAssertTrue(app.navigationBars["联网设置"].waitForNonExistence(timeout: 10))
+            // 自动搜索和手动浏览是两个不同的选择器。
+            let channel = app.buttons["automaticSearchChannel"]
+            reveal(channel, in: app, upwards: false)
+            channel.tap()
+            app.buttons["Brave Search"].tap()
+            saveAllowedHost(in: app)
         }
         capture(research ? "tools-research-preset" : "tools-basic-preset", app: app)
         let result = app.buttons["labViewResult"]
         reveal(result, in: app)
         result.tap()
         XCTAssertTrue(app.buttons["sendMessage"].waitForExistence(timeout: 10))
+    }
+
+    /// 在搜索设置中展开网页读取、写入测试域名并确认保存返回。
+    @MainActor
+    private func saveAllowedHost(in app: XCUIApplication) {
+        XCTAssertTrue(app.navigationBars["搜索设置"].waitForExistence(timeout: 10))
+        // 折叠状态不会创建域名输入框，先定位开关再查找输入框。
+        let disclosure = app.descendants(matching: .any).matching(identifier: "webReadingDisclosure").firstMatch
+        reveal(disclosure, in: app)
+        disclosure.tap()
+        // 允许列表只包含离线测试网页的域名。
+        let hosts = app.descendants(matching: .any).matching(identifier: "webAllowedHostsField").firstMatch
+        reveal(hosts, in: app)
+        hosts.tap(); hosts.typeText("example.com")
+        app.buttons["dismissToolSettingsKeyboard"].tap()
+        app.buttons["saveNetworkSettings"].tap()
+        XCTAssertTrue(app.navigationBars["搜索设置"].waitForNonExistence(timeout: 10))
+    }
+
+    /// 核对当前任务的首个联网目标和同意范围，避免误点上一次任务的弹窗。
+    @MainActor
+    private func assertNetworkPrompt(in app: XCUIApplication, target: String) {
+        // 详情需同时包含首个操作和本任务选中的搜索服务。
+        let detail = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@ AND label CONTAINS %@", target, "Brave Search")).firstMatch
+        XCTAssertTrue(detail.waitForExistence(timeout: 15), "授权目标不匹配：\(target)")
+        XCTAssertTrue(detail.label.contains("可读取的网站：example.com"))
+        XCTAssertTrue(app.buttons["toolAuthorizationAllow"].waitForExistence(timeout: 5))
+        XCTAssertEqual(app.buttons["toolAuthorizationAllow"].label, "允许本次任务联网")
+        XCTAssertEqual(app.buttons["toolAuthorizationDeny"].label, "拒绝本次任务联网")
     }
 
     @MainActor
@@ -206,16 +250,27 @@ final class BoneBuiltInToolsUITests: XCTestCase {
 
     @MainActor
     private func reveal(_ element: XCUIElement, in app: XCUIApplication, upwards: Bool = true) {
-        for _ in 0..<8 {
-            let top = app.navigationBars.firstMatch.exists ? app.navigationBars.firstMatch.frame.maxY + 8 : app.frame.minY + 60
-            let bottom = app.tabBars.firstMatch.exists ? app.tabBars.firstMatch.frame.minY - 85 : app.frame.maxY - 90
+        // 长表单上快速甩动可能跳过整屏内容，短拖动保留前后两屏重叠区域。
+        let lower = app.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: 0.70))
+        let upper = app.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: 0.30))
+        // 实验室的运行按钮固定在底部，进入搜索设置后不再占用表单区域。
+        let runButton = app.buttons["labRunTask"]
+        for _ in 0..<10 {
+            // 元素尚未加载时先沿调用方给定的方向查找。
+            var scrollUp = upwards
             if element.exists {
+                // 仅对已加载的元素计算实际可见区域，避免在列表末尾重复拖动。
+                let top = app.navigationBars.firstMatch.exists ? app.navigationBars.firstMatch.frame.maxY + 8 : app.frame.minY + 60
+                let bottom = app.tabBars.firstMatch.exists ? app.tabBars.firstMatch.frame.minY : app.frame.maxY
+                let visibleBottom = runButton.exists ? min(bottom, runButton.frame.minY - 12) : bottom
                 let rect = element.frame
-                if rect.minY >= top && rect.maxY <= bottom && rect.height > 0 && element.isHittable { return }
-                if rect.minY < top { app.swipeDown(velocity: .fast) } else { app.swipeUp(velocity: .fast) }
-            } else if upwards { app.swipeUp(velocity: .fast) } else { app.swipeDown(velocity: .fast) }
+                if rect.minY >= top && rect.maxY <= visibleBottom && rect.height > 0 && element.isHittable { return }
+                scrollUp = rect.minY >= top
+            }
+            (scrollUp ? lower : upper).press(forDuration: 0.05, thenDragTo: scrollUp ? upper : lower,
+                                             withVelocity: .slow, thenHoldForDuration: 0)
         }
-        XCTAssertTrue(element.exists && element.isHittable)
+        XCTAssertTrue(element.exists && element.isHittable, "未能滚动到目标控件：\(element)")
     }
 
     @MainActor

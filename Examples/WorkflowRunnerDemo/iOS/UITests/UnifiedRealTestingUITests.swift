@@ -43,7 +43,7 @@ final class UnifiedRealTestingUITests: XCTestCase {
         reveal(details, app); details.tap()
         let evidence = app.staticTexts["validationCalculatorEvidence"]
         reveal(evidence, app)
-        XCTAssertTrue(evidence.label.contains("391"))
+        XCTAssertEqual(evidence.label, "计算器实际结果：391")
         capture("unified-calculator-evidence", app)
     }
 

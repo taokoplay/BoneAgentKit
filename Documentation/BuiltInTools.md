@@ -217,6 +217,25 @@ let readBytes = BoneFileResourceToolFactory.makeReadBytesTool(
 
 文件资源 Host 使用内容寻址快照。快照内容和派生视图应由 Host 保存在应用私有存储，调用时按 `id`、`version` 和 `sha256` 定位。删除源文件后是否仍可读取，取决于 Host 是否保留快照。
 
+### 持久文件容量管理
+
+`BoneFileResourceStore` 新导入的无 BOM UTF-8 文本经全文分块校验后，原始字节和文本页共用一个快照。带 UTF-8 BOM 的文本和 UTF-16、GBK、GB18030 仍保存独立的规范化视图。`readBytes` 读取原始字节，`readText` 的偏移始终按规范化 UTF-8 计算。旧版分离视图可继续读取，重复导入复用首次保存的元数据，不迁移或自动删除旧副本。`normalizedTextPathToken` 是内部标记，不能拼接为磁盘路径；旧版 SDK 不认识新标记，降级前要保留旧存档。
+
+```swift
+// privateDirectory 为宿主控制的专用目录；同目录的所有写入方应统一配置上限。
+let store = BoneFileResourceStore(directory: privateDirectory, maximumStorageBytes: 512 * 1_048_576)
+// 先查看可回收量，是否执行回收由宿主决定。
+let usage = try await store.storageUsage()
+if usage.reclaimableBytes > 0 {
+    try await store.collectGarbage()
+}
+```
+
+- 原 `init(directory:)` 不限制总容量；单文件 `maximumBytes` 仍分别限制原文和规范化输出。`maximumStorageBytes` 约束提交后的逻辑字节数，新增内容超限抛 `capacityExceeded`，不会自动驱逐已有版本。导入期间的临时原文、转码文件和文件系统开销不在此上限内，宿主仍需为峰值留空间。
+- `storageUsage()` 的 `totalBytes` 是 `blobBytes`、`viewBytes` 和 `metadataBytes` 之和。共享原文只算一次，孤儿仍占配额，`reclaimableBytes` 是总量的子集。查询、回收和带配额的新提交会扫描目录及元数据；普通分页不扫描目录。首次恢复或原文文件身份、状态时间变化时会重新计算原文摘要。
+- `remove(_:)` 前先撤销授权并核对其他会话是否仍使用同一精确引用。`collectGarbage()` 只清理受管命名且没有元数据引用的原文和视图，返回移除的逻辑字节数。它不清理仍有元数据的旧版本、临时文件或其他宿主文件。元数据损坏或已有正文目录但索引目录丢失时，先恢复索引再回收；不能手动清空索引来腾空间。
+- 同目录的新版 Store 使用目录锁协调提交、计量和删除。此锁只约束遵守约定的写入方；不要混用旧写入器或直接修改目录。取消或磁盘错误可能使回收只完成一部分，可重新查询和执行。此机制不提供掉电事务、加密或存档认证。
+
 ### `resource.list`
 
 列出当前会话已经授权的文本资源。输入字段如下。
@@ -351,6 +370,8 @@ PDF 页请求示例如下。
 ```
 
 `text`、`officeText` 和 `archiveEntry` 的 `nextOffset` 必须在同一派生视图中递增。PDF 页面使用 `pageIndex` 续读，不使用 `nextOffset`。
+
+`officeText` 的偏移和预算按投影文本的 UTF-8 字节计算。窗口末端会退回完整的 Unicode 标量边界；非末尾窗口容不下首个标量、或起点落在续字节上时，返回 `invalidRequest`。建议每页至少预留 4 字节，续读使用返回的 `nextOffset`，不要按请求预算累加。收集一个 XML 条目时只展开一次，但不同分页请求仍会重新生成投影。
 
 ### `resource.readOffice`
 
@@ -691,7 +712,7 @@ Demo Schema 2 只服务于 Demo 的附件预览和搜索扩读体验，不改变
 
 WorkflowRunnerDemo 已接入上述 24 个稳定工具的装配路径。Demo 的 Effect Store 是有界进程内账本，负责当前会话的授权、Intent 和 Receipt。它不替代下游产品自己的持久 Workflow 存储，也不自动为下游产品申请 Apple 权限或网络凭据。
 
-Demo 已支持统一文件资源的内容寻址快照、跨进程恢复和会话引用恢复。下游接入方仍需实现自己的快照保留、撤销、配额、垃圾回收、权限重验和恢复策略。
+Demo 已支持统一文件资源的内容寻址快照、跨进程恢复和会话引用恢复。下游接入方仍需制定快照保留、撤销、权限重验和恢复策略，并按需配置[持久文件容量管理](#持久文件容量管理)中的配额与回收时机。
 
 ## 已实现能力与明确边界
 

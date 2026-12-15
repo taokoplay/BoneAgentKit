@@ -13,7 +13,11 @@ final class LabToolChoice: Identifiable {
 @Observable @MainActor
 final class LabWorkspaceModel {
     enum Tab: Hashable { case chat, laboratory }
-    enum Destination: Hashable { case tools, structured, workflow, textResource, localModels, validationResult, search }
+    enum Destination: Hashable {
+        case tools, structured, workflow, textResource, localModels, validationResult, search
+        /// 用同一份本地资源运行两组上下文策略。
+        case resourceCompactionComparison
+    }
     enum Configuration: Identifiable, Equatable {
         case settings, model, network, instructions, guide(BoneBuiltInToolGroup)
         var id: String {

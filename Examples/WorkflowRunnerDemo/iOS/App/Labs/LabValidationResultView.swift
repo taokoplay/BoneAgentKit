@@ -52,7 +52,7 @@ struct LabValidationResultView: View {
                     }
                 }
                 Section {
-                    DisclosureGroup("查看实际请求") {
+                    DisclosureGroup {
                         Text("助手说明").font(.subheadline.bold())
                         Text(report.request.settings.systemPrompt.isEmpty ? "未设置" : report.request.settings.systemPrompt)
                             .textSelection(.enabled)
@@ -70,8 +70,10 @@ struct LabValidationResultView: View {
                             Text("计算器实际结果：" + values.map { $0.formatted() }.joined(separator: "、"))
                                 .accessibilityIdentifier("validationCalculatorEvidence")
                         }
+                    } label: {
+                        // 标题和展开的请求证据必须可独立定位。
+                        Text("查看实际请求").accessibilityIdentifier("validationRequestDetails")
                     }
-                    .accessibilityIdentifier("validationRequestDetails")
                 }
             } else if let error = model.errorMessage {
                 Section("测试未完成") {

@@ -3,6 +3,25 @@ import XCTest
 final class FileRecoveryUITests: XCTestCase {
     override func setUpWithError() throws { continueAfterFailure = false; executionTimeAllowance = 120 }
 
+    /// 从聊天确认面板继续生成，最终回复使用原有分页结果。
+    @MainActor
+    func testOutputRecoveryKeepsCompletedToolResults() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["--live-chat-ui-test", "--file-recovery-ui-test", "--seed-file-recovery-ui-state", "--reply-recovery-ui-test"]
+        app.launch()
+        let recover = app.buttons["continueTruncatedOutput"]
+        XCTAssertTrue(recover.waitForExistence(timeout: 25))
+        // SwiftUI 按设备区域格式化 Token 数，归一化数字后核对面板实际显示的额度。
+        let details = app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "回复在")).firstMatch
+        XCTAssertTrue(details.waitForExistence(timeout: 5))
+        XCTAssertTrue(String(details.label.filter(\.isNumber)).hasSuffix("4096"), details.label)
+        recover.tap()
+        let finalAnswer = app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "文件内容概览已完成")).firstMatch
+        XCTAssertTrue(finalAnswer.waitForExistence(timeout: 15))
+        XCTAssertTrue(app.staticTexts["4 次推理 · 2 次工具调用"].exists)
+        XCTAssertFalse(app.buttons["retryFailedTask"].exists)
+    }
+
     /// 使用自建大附件验证保存设置切换与存档保护，无真实模型或用户文件访问。
     @MainActor
     func testDiskResourceImportBlocksPersistenceAndPreservesArchive() throws {

@@ -387,20 +387,20 @@ private final class LiveWorkflowLabModel {
     /// - Returns: Session 已创建且状态允许写入 waitingForUser 时返回 true。
     var canWaitForRecoverableUser: Bool {
         guard let state = recoverableSessionInspection?.session.state else { return false }
-        return state == .active || state == .paused
+        return state == .active
     }
 
     /// 当前 Session 是否处于等待用户后可以恢复的状态。
-    /// - Returns: Session 状态为 waitingForUser 时返回 true。
+    /// - Returns: 已暂停或等待用户的 Session 需要先显式恢复。
     var canResumeRecoverableSession: Bool {
-        recoverableSessionInspection?.session.state == .waitingForUser
+        guard let state = recoverableSessionInspection?.session.state else { return false }
+        return state == .waitingForUser || state == .paused
     }
 
     /// 当前 Session 是否允许发送一轮用户输入。
     /// - Returns: Session 处于 active、paused 或 waitingForUser 时返回 true。
     var canSendRecoverableInput: Bool {
-        guard let state = recoverableSessionInspection?.session.state else { return false }
-        return state == .active || state == .paused || state == .waitingForUser
+        recoverableSessionInspection?.session.state == .active || canResumeRecoverableSession
     }
 
     func run(prompt: String, mode: DemoRunMode, store: LiveChatSettingsStore, calculatorEnabled: Bool) {

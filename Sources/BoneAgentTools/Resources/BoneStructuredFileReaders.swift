@@ -86,7 +86,7 @@ public enum BoneStructuredFileReaders {
         let inspection = try inspectOffice(at: url, fileExtension: fileExtension)
         var projection = Data()
         for entryName in inspection.textEntryNames {
-            let xmlData = try readEntireArchiveEntry(at: url, name: entryName, maximumBytes: maximumOfficeTextBytes)
+            let xmlData = try BoneFileArchiveReader.readEntireEntry(at: url, name: entryName, maximumBytes: maximumOfficeTextBytes)
             guard let xml = String(data: xmlData, encoding: .utf8) else { throw BoneFileResourceError.parseFailed }
             guard projection.count < maximumOfficeTextBytes else { throw BoneFileResourceError.capacityExceeded }
             // 为当前 XML 文本预留一个换行字节，确保总投影不超过预算。
@@ -100,10 +100,14 @@ public enum BoneStructuredFileReaders {
               offset == projection.count || projection[offset] & 0xC0 != 0x80 else {
             throw BoneFileResourceError.invalidRequest
         }
-        let end = min(projection.count, offset + maximumBytes)
-        let pageEnd = utf8Prefix(projection.subdata(in: offset..<end), maximumBytes: end - offset)
+        // 在完整投影上检查窗口末端，保留下一个字节才能识别跨窗口 UTF-8 字符。
+        var end = offset + min(maximumBytes, projection.count - offset)
+        while end > offset && end < projection.count && projection[end] & 0xC0 == 0x80 { end -= 1 }
+        guard end > offset || offset == projection.count else {
+            throw BoneFileResourceError.invalidRequest
+        }
         return try BoneFileOfficeTextPage(offset: offset,
-                                          text: String(decoding: projection[offset..<(offset + pageEnd)], as: UTF8.self),
+                                          text: String(decoding: projection[offset..<end], as: UTF8.self),
                                           totalByteCount: projection.count)
     }
 
@@ -122,7 +126,7 @@ public enum BoneStructuredFileReaders {
                 .sorted()
             var paragraphs: [BoneFileOfficeParagraph] = []
             for name in names {
-                let data = try readEntireArchiveEntry(at: url, name: name, maximumBytes: maximumOfficeTextBytes)
+                let data = try BoneFileArchiveReader.readEntireEntry(at: url, name: name, maximumBytes: maximumOfficeTextBytes)
                 paragraphs.append(contentsOf: try DOCXParser.parse(data: data))
                 guard paragraphs.count <= maximumOfficeStructureItems else {
                     throw BoneFileResourceError.capacityExceeded
@@ -136,7 +140,7 @@ public enum BoneStructuredFileReaders {
                 .sorted { slideNumber($0) < slideNumber($1) }
             var slides: [BoneFileOfficeSlide] = []
             for name in names {
-                let data = try readEntireArchiveEntry(at: url, name: name, maximumBytes: maximumOfficeTextBytes)
+                let data = try BoneFileArchiveReader.readEntireEntry(at: url, name: name, maximumBytes: maximumOfficeTextBytes)
                 let text = try PPTXParser.parse(data: data)
                 slides.append(try BoneFileOfficeSlide(slideIndex: slideNumber(name), text: text))
                 guard slides.count <= maximumOfficeStructureItems else {
@@ -167,7 +171,7 @@ public enum BoneStructuredFileReaders {
             guard let target = relationships[sheet.relationshipID] else { throw BoneFileResourceError.parseFailed }
             let targetName = resolveXLSXTarget(target)
             guard entries.contains(targetName) else { throw BoneFileResourceError.parseFailed }
-            let data = try readEntireArchiveEntry(at: url, name: targetName, maximumBytes: maximumOfficeTextBytes)
+            let data = try BoneFileArchiveReader.readEntireEntry(at: url, name: targetName, maximumBytes: maximumOfficeTextBytes)
             let cells = try XLSXSheetParser.parser(data: data, sharedStrings: sharedStrings).cells
             guard totalCells <= maximumOfficeStructureItems - cells.count else {
                 throw BoneFileResourceError.capacityExceeded
@@ -188,7 +192,7 @@ public enum BoneStructuredFileReaders {
     /// - Returns: 按索引排列的共享字符串。
     private static func readSharedStrings(at url: URL, entries: [String]) throws -> [String] {
         guard entries.contains("xl/sharedStrings.xml") else { return [] }
-        let data = try readEntireArchiveEntry(at: url, name: "xl/sharedStrings.xml", maximumBytes: maximumOfficeTextBytes)
+        let data = try BoneFileArchiveReader.readEntireEntry(at: url, name: "xl/sharedStrings.xml", maximumBytes: maximumOfficeTextBytes)
         return try XLSXSharedStringsParser.parse(data: data)
     }
 
@@ -200,7 +204,7 @@ public enum BoneStructuredFileReaders {
     /// - Returns: 完整 XML 字节。
     private static func readOfficeEntry(at url: URL, entries: [String], name: String) throws -> Data {
         guard entries.contains(name) else { throw BoneFileResourceError.parseFailed }
-        return try readEntireArchiveEntry(at: url, name: name, maximumBytes: maximumOfficeTextBytes)
+        return try BoneFileArchiveReader.readEntireEntry(at: url, name: name, maximumBytes: maximumOfficeTextBytes)
     }
 
     /// 将 workbook relationship 的目标解析为 ZIP 内部规范路径。
@@ -218,28 +222,6 @@ public enum BoneStructuredFileReaders {
         guard let match = name.range(of: #"slide([0-9]+)\.xml$"#, options: .regularExpression),
               let value = Int(name[match].dropFirst(5).dropLast(4)) else { return 0 }
         return value
-    }
-
-    /// 分页收集一个 XML 条目，避免把 64 KiB 工具页误当成完整 XML 文档。
-    /// - Parameters:
-    ///   - url: OOXML 压缩包快照路径。
-    ///   - name: 包内 XML 条目名。
-    ///   - maximumBytes: 单条 XML 的展开预算。
-    /// - Returns: 完整且不超过预算的 XML 字节。
-    private static func readEntireArchiveEntry(at url: URL, name: String, maximumBytes: Int) throws -> Data {
-        var result = Data()
-        var offset = 0
-        while true {
-            let page = try BoneFileArchiveReader.readEntry(at: url, name: name, offset: offset,
-                                                           maximumBytes: BoneFileResourceByteReadRequest.maximumPageBytes)
-            guard result.count <= maximumBytes - page.data.count else {
-                throw BoneFileResourceError.capacityExceeded
-            }
-            result.append(page.data)
-            guard let nextOffset = page.nextOffset else { return result }
-            guard nextOffset > offset else { throw BoneFileResourceError.parseFailed }
-            offset = nextOffset
-        }
     }
 
     private static func utf8Prefix(_ bytes: Data, maximumBytes: Int) -> Int {

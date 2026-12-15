@@ -87,7 +87,7 @@ actor DemoNetworkConsent {
             pending = existing
         } else {
             let request = DemoToolAuthorizationRequest(id: UUID(), title: "允许本次任务联网？",
-                detail: "首次操作：\(tool.title)\n\(target)\n\n" + current.scope.explanation)
+                detail: "首次操作：\(tool.title)\n\(target)\n\n" + current.scope.explanation, scope: .taskNetwork)
             pending = Task { try await handlers.authorize(request) }
             active?.pending = pending
             active?.prompts += 1

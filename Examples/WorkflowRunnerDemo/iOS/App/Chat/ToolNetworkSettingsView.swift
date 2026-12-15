@@ -264,7 +264,7 @@ struct ToolNetworkSettingsView: View {
 
     private var webReadingSection: some View {
         Section {
-            DisclosureGroup("网页读取（可选）") {
+            DisclosureGroup {
                 TextField("例如：developer.apple.com\ndocs.swift.org", text: $hosts, axis: .vertical)
                     .lineLimit(3...8).keyboardType(.URL)
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
@@ -274,6 +274,8 @@ struct ToolNetworkSettingsView: View {
                 Text("每行填一个公开域名，不含协议、路径或通配符；可留空，访问前仍需你确认。")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
+            } label: {
+                Text("网页读取（可选）").accessibilityIdentifier("webReadingDisclosure")
             }
             .frame(minHeight: 44)
         }

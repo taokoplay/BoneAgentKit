@@ -11,6 +11,8 @@ final class LiveToolInteractionModel {
             case question(BoneUserQuestion)
             case authorization(DemoToolAuthorizationRequest)
             case pdfPassword(DemoPDFPasswordRequest)
+            /// 当前回复允许申请单次较大的输出额度。
+            case outputRecovery(previousLimit: Int, retryLimit: Int)
         }
 
         let id: UUID
@@ -63,6 +65,25 @@ final class LiveToolInteractionModel {
     func authorize(_ approved: Bool, requestID: UUID) {
         guard let pending, pending.id == requestID,
               case .authorization = pending.content else { return }
+        finish(.success(.authorization(approved)), requestID: requestID)
+    }
+
+    /// 返回当前截断恢复请求的选择，关闭面板或等待超时时沿用原截断状态。
+    func confirmOutputRecovery(previousLimit: Int, retryLimit: Int) async throws -> Bool {
+        let request = Pending(id: UUID(), content: .outputRecovery(previousLimit: previousLimit, retryLimit: retryLimit))
+        do {
+            let response = try await wait(for: request)
+            guard case .authorization(let approved) = response else { return false }
+            return approved
+        } catch is CancellationError {
+            try Task.checkCancellation()
+            return false
+        }
+    }
+
+    /// 只接受属于当前输出恢复面板的点击，避免迟到事件继续另一轮请求。
+    func resolveOutputRecovery(_ approved: Bool, requestID: UUID) {
+        guard let pending, pending.id == requestID, case .outputRecovery = pending.content else { return }
         finish(.success(.authorization(approved)), requestID: requestID)
     }
 

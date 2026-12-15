@@ -542,6 +542,12 @@ final class LiveChatModel {
         let transport: any BoneInferenceHTTPTransport = isUITesting
             ? LiveChatUITestTransport(provider: settings.provider)
             : BoneInferenceURLSessionTransport()
+        // 旧的离线重试回归仍覆盖原失败路径，新的专项覆盖同轮继续生成。
+        let confirmsRecovery = !isUITesting || ProcessInfo.processInfo.arguments.contains("--reply-recovery-ui-test")
+        let interactionModel = interactions
+        let recoverReply: @Sendable (Int, Int) async throws -> Bool = { previousLimit, retryLimit in
+            try await interactionModel.confirmOutputRecovery(previousLimit: previousLimit, retryLimit: retryLimit)
+        }
         return try await DemoLiveChatSession.make(settings: settings, apiKey: key, transport: transport,
             observer: observer, textResources: resourceStore, fileResources: fileResourceStore, imageInputConfiguration: configuration,
             bindingID: settings.conversationBindingID, restoredState: restoredState,
@@ -550,7 +556,8 @@ final class LiveChatModel {
             browserSearch: browserSearch.handler,
             appleTools: appleToolHost.handlers,
             restoredResourceReferences: resources.filter { restoredResourceIDs.contains($0.id) }.map { $0.preview.reference },
-            restoredFileResourceReferences: fileResources.filter { restoredFileResourceIDs.contains($0.id) }.map(\.reference))
+            restoredFileResourceReferences: fileResources.filter { restoredFileResourceIDs.contains($0.id) }.map(\.reference),
+            confirmOutputRecovery: confirmsRecovery ? recoverReply : nil)
     }
 
     private func receive(_ update: DemoLiveChatUpdate, generation: UUID) {

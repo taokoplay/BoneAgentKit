@@ -105,6 +105,8 @@
 		E185B6AEEBE913880A2FED47 /* LiveValidationModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A99D9D9FCD98C4E66E4CA55C /* LiveValidationModel.swift */; };
 		E36A4226EA52C96BDF223304 /* LabUITestAppearance.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2CA09B281091E1191191F167 /* LabUITestAppearance.swift */; };
 		E39D895F3FF886608CAEEA04 /* TextResourceLabView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00766EBCBD23D10705B8A88 /* TextResourceLabView.swift */; };
+		892B70F726E64D4884796377 /* ResourceCompactionComparisonView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9F04E4706325487C930CEE60 /* ResourceCompactionComparisonView.swift */; };
+		A44B5D937C11489B8E7D5313 /* ResourceCompactionComparison.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C6266086EB94B80BC306FC9 /* ResourceCompactionComparison.swift */; };
 		E404C205D23480E27718A026 /* DemoWebFetchNavigationPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF0156DC7822633BA5B969B9 /* DemoWebFetchNavigationPolicy.swift */; };
 		E4B43DF6698C18F6B0C85D51 /* DemoCalculatorTool.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E27D77A8C612F017F4C199F /* DemoCalculatorTool.swift */; };
 		E75931CC771A3645A6863961 /* DemoConversationArchive.swift in Sources */ = {isa = PBXBuildFile; fileRef = 01B572DAF5A3F26556807891 /* DemoConversationArchive.swift */; };
@@ -214,6 +216,8 @@
 		ABFFA21C17395E94211D29C1 /* LiveToolInteractionSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveToolInteractionSheet.swift; sourceTree = "<group>"; };
 		AFD383E20B1FDC997F458393 /* ScenarioLabModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScenarioLabModel.swift; sourceTree = "<group>"; };
 		B00766EBCBD23D10705B8A88 /* TextResourceLabView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TextResourceLabView.swift; sourceTree = "<group>"; };
+		9F04E4706325487C930CEE60 /* ResourceCompactionComparisonView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ResourceCompactionComparisonView.swift; sourceTree = "<group>"; };
+		7C6266086EB94B80BC306FC9 /* ResourceCompactionComparison.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = ResourceCompactionComparison.swift; path = ../../ResourceReadingDemo/Sources/ResourceReadingDemo/ResourceCompactionComparison.swift; sourceTree = SOURCE_ROOT; };
 		B5EDEF72ACC1D41E049C6832 /* LiveChatAttachmentsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveChatAttachmentsView.swift; sourceTree = "<group>"; };
 		B6AA0E77D994353467EB5F50 /* BoneAgentLabUITests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = BoneAgentLabUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		BCCC69A4D0CE68D2004AD6F4 /* UnifiedRealTestingUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UnifiedRealTestingUITests.swift; sourceTree = "<group>"; };
@@ -293,6 +297,7 @@
 				474E08992A928B8924F69C84 /* Packages */,
 				2A6502344340EB3B2929CE0C /* UITests */,
 				8CDDD0781459FDCC844BFE08 /* WorkflowRunnerDemo */,
+				7C6266086EB94B80BC306FC9 /* ResourceCompactionComparison.swift */,
 				99679B30B3D4C98E232E60A9 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -318,6 +323,7 @@
 				8E11EC358A7C1BB72F3AFD1B /* LiveWorkflowLabView.swift */,
 				22F573413A96F99C9333E034 /* LocalModelLabModel.swift */,
 				7FD081C98EFE1DA51D6025CD /* LocalModelLabView.swift */,
+				9F04E4706325487C930CEE60 /* ResourceCompactionComparisonView.swift */,
 				8B890AC695CAD417DECF034B /* SDKCapabilitiesLabView.swift */,
 				3A1914F86BE003B57349115E /* StructuredOutputLabView.swift */,
 				B00766EBCBD23D10705B8A88 /* TextResourceLabView.swift */,
@@ -673,6 +679,8 @@
 				D18CD4CA0220FADC51C97294 /* ScenarioLabView.swift in Sources */,
 				A9CC00395E91226DAA517337 /* StructuredOutputLabView.swift in Sources */,
 				E39D895F3FF886608CAEEA04 /* TextResourceLabView.swift in Sources */,
+				892B70F726E64D4884796377 /* ResourceCompactionComparisonView.swift in Sources */,
+				A44B5D937C11489B8E7D5313 /* ResourceCompactionComparison.swift in Sources */,
 				D4582E7D23B9D4A0F974E2FD /* ToolNetworkSettingsView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -811,7 +819,7 @@
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				CODE_SIGN_STYLE = Automatic;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 19;
+				CURRENT_PROJECT_VERSION = 21;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				ENABLE_NS_ASSERTIONS = NO;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
@@ -890,7 +898,7 @@
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				CODE_SIGN_STYLE = Automatic;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 19;
+				CURRENT_PROJECT_VERSION = 21;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				ENABLE_TESTABILITY = YES;

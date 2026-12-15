@@ -70,7 +70,12 @@ final class FileResourceStoreTests: XCTestCase {
     }
 
     /// 生成一个包含单个 raw deflate 条目的 ZIP，验证流式展开读取路径。
-    private func makeDeflatedZIP(name: String, data: Data) -> Data {
+    /// - Parameters:
+    ///   - name: ZIP 条目名。
+    ///   - data: 用于大小和 CRC 声明的原始字节。
+    ///   - compressedData: 可选 raw deflate 字节；省略时复用 archive body 夹具。
+    /// - Returns: 包含一个 deflate 条目的完整 ZIP 字节。
+    private func makeDeflatedZIP(name: String, data: Data, compressedData: Data? = nil) -> Data {
         func append16(_ value: UInt16, to output: inout Data) {
             output.append(UInt8(value & 0xff)); output.append(UInt8(value >> 8))
         }
@@ -78,7 +83,8 @@ final class FileResourceStoreTests: XCTestCase {
             append16(UInt16(value & 0xffff), to: &output); append16(UInt16(value >> 16), to: &output)
         }
         let nameData = Data(name.utf8)
-        let compressed = Data(base64Encoded: "SyxKzsgsS1VIyk+pBAA=")!
+        // 可注入跨页夹具，同时保留已有固定解压样本的默认行为。
+        let compressed = compressedData ?? Data(base64Encoded: "SyxKzsgsS1VIyk+pBAA=")!
         let checksum = data.withUnsafeBytes { raw in
             UInt32(zlib.crc32(0, raw.bindMemory(to: Bytef.self).baseAddress, uInt(data.count)))
         }
@@ -252,6 +258,24 @@ final class FileResourceStoreTests: XCTestCase {
         }
     }
 
+    /// 等长替换已校验快照后，同一实例也不能从原文复用路径返回错误正文。
+    func testWarmUTF8ReadRejectsSameSizeReplacement() async throws {
+        try await withStore { root, store in
+            try await withSource(Data("stable".utf8)) { url in
+                let value = try await store.importFile(source: url, encoding: .utf8)
+                let first = try await store.readText(reference: value.reference)
+                XCTAssertEqual(first.text, "stable")
+                // 长度不变但文件身份已替换，不允许沿用之前的摘要缓存。
+                let blob = root.appendingPathComponent("blobs/\(value.reference.sha256).blob")
+                try Data("broken".utf8).write(to: blob, options: .atomic)
+                do {
+                    _ = try await store.readText(reference: value.reference)
+                    XCTFail("被替换的原文不能进入文本页")
+                } catch let error as BoneFileResourceError { XCTAssertEqual(error, .expired) }
+            }
+        }
+    }
+
     /// 父进程删除原始文件后，独立子进程仍能恢复文本派生视图和二进制原始快照。
     func testResourceSnapshotSurvivesIndependentProcessRestart() async throws {
         // 创建跨进程测试专用目录，父进程和子进程共享同一份持久化快照。
@@ -409,6 +433,72 @@ final class FileResourceStoreTests: XCTestCase {
         } catch let error as BoneFileResourceError {
             XCTAssertEqual(error, .expired)
             print("BONE_RESOURCE_TAMPERED_OK")
+        }
+    }
+
+    /// 自动与显式 UTF-8 导入只保存原文，移除来源后新实例仍可按原始字节分页。
+    func testUTF8UsesOneSnapshotAfterReopen() async throws {
+        try await withStore { root, store in
+            // 四字节标量跨块，块内的 U+FEFF 是正文，不是文件头。
+            let prefix = String(repeating: "a", count: BoneFileResourceStore.maximumChunkBytes - 2)
+            let suffix = "😀\u{FEFF}中文\r\n"
+            let bytes = Data((prefix + suffix).utf8)
+            try await withSource(bytes) { url in
+                let imported = try await store.importFile(source: url)
+                let repeated = try await store.importFile(source: url, encoding: .utf8)
+                XCTAssertEqual(imported.reference, repeated.reference)
+                XCTAssertEqual(imported.normalizedUTF8ByteCount, bytes.count)
+                try FileManager.default.removeItem(at: url)
+                // 独立枚举，避免计量 API 自己漏算副本导致误通过。
+                let views = try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent("views").path)
+                XCTAssertTrue(views.isEmpty)
+                let reopened = BoneFileResourceStore(directory: root)
+                let text = try await reopened.readText(reference: imported.reference, offset: prefix.utf8.count)
+                XCTAssertEqual(text.text, suffix)
+                let raw = try await reopened.readBytes(.init(reference: imported.reference, offset: prefix.utf8.count, maximumBytes: 64))
+                XCTAssertEqual(raw.data, Data(suffix.utf8))
+            }
+        }
+    }
+
+    /// 文件前缀合法不代表全文合法，截断尾部与错误续字节均不得发布。
+    func testUTF8RejectsInvalidSuffixAfterValidChunk() async throws {
+        try await withStore { root, store in
+            // 首块完整合法，错误只能在下一块被发现。
+            let prefix = Data(repeating: 65, count: BoneFileResourceStore.maximumChunkBytes)
+            for tail in [Data([0xF0, 0x9F]), Data([0xE4, 0x20, 0xAD])] {
+                try await withSource(prefix + tail) { url in
+                    do {
+                        _ = try await store.importFile(source: url, kind: .text)
+                        XCTFail("非法 UTF-8 尾部不应通过导入")
+                    } catch let error as BoneFileResourceError { XCTAssertEqual(error, .invalidEncoding) }
+                }
+            }
+            for directory in ["metadata", "blobs", "views"] {
+                XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent(directory).path).isEmpty)
+            }
+        }
+    }
+
+    /// UTF-8 BOM 只从文本页剥离；派生视图缺失时不能退回包含 BOM 的原文。
+    func testUTF8BOMKeepsSeparateViewAndOriginalBytes() async throws {
+        try await withStore { root, store in
+            // 原始文件头多出三字节，页偏移以剥离后的中文正文为准。
+            let bytes = Data([0xEF, 0xBB, 0xBF]) + Data("中文".utf8)
+            try await withSource(bytes) { url in
+                let value = try await store.importFile(source: url, encoding: .utf8)
+                let raw = try await store.readBytes(.init(reference: value.reference, offset: 0, maximumBytes: 64))
+                XCTAssertEqual(raw.data, bytes)
+                let page = try await store.readText(reference: value.reference, maximumBytes: 4)
+                XCTAssertEqual(page.text, "中")
+                XCTAssertEqual(page.nextOffset, 3)
+                let token = try XCTUnwrap(value.normalizedTextPathToken)
+                try FileManager.default.removeItem(at: root.appendingPathComponent("views/\(token).utf8"))
+                do {
+                    _ = try await store.restore(value.reference)
+                    XCTFail("缺失派生视图应拒绝恢复")
+                } catch let error as BoneFileResourceError { XCTAssertEqual(error, .expired) }
+            }
         }
     }
 
@@ -659,6 +749,133 @@ final class FileResourceStoreTests: XCTestCase {
                     BoneFileResourceOfficeStructureRequest(reference: metadata.reference)
                 )
                 XCTAssertEqual(structure.structure.paragraphs.map(\.text), ["Hello & 世界"])
+            }
+        }
+    }
+
+    /// Office 窗口跨越中文与四字节字符时保持 UTF-8 边界、预算和连续偏移。
+    func testOfficeTextUTF8WindowsPreserveOffsetsAndBudgets() async throws {
+        // 首字节 ASCII 后接三字节、四字节字符，覆盖不同的窗口截断位置。
+        let xml = Data("<document><p>A中😀B</p></document>".utf8)
+        try await withSource(makeStoredZIP(name: "word/document.xml", data: xml)) { url in
+            // 预算二至三字节均会落在中文内部，只能先返回 ASCII。
+            for budget in [2, 3] {
+                // 第一页必须保留未能完整返回的字符，供 nextOffset 继续读取。
+                let page = try BoneStructuredFileReaders.readOfficeText(at: url, fileExtension: "docx", maximumBytes: budget)
+                XCTAssertEqual(page.text, "A")
+                XCTAssertEqual(page.offset, 0)
+                XCTAssertEqual(page.nextOffset, 1)
+                XCTAssertLessThanOrEqual(page.text.utf8.count, budget)
+            }
+            // 合法字符起点和完整预算应返回原始字符，不能生成替换字符。
+            let chinese = try BoneStructuredFileReaders.readOfficeText(at: url, fileExtension: "docx", offset: 1, maximumBytes: 3)
+            XCTAssertEqual(chinese.text, "中")
+            XCTAssertEqual(chinese.nextOffset, 4)
+            // 三字节字符自身也不能被小窗口拆开。
+            for budget in 1...2 {
+                XCTAssertThrowsError(try BoneStructuredFileReaders.readOfficeText(at: url, fileExtension: "docx", offset: 1, maximumBytes: budget)) { error in
+                    XCTAssertEqual(error as? BoneFileResourceError, .invalidRequest)
+                }
+            }
+            // 四字节字符的所有不完整预算均必须拒绝，不能返回零进度页面。
+            for budget in 1...3 {
+                XCTAssertThrowsError(try BoneStructuredFileReaders.readOfficeText(at: url, fileExtension: "docx", offset: 4, maximumBytes: budget)) { error in
+                    XCTAssertEqual(error as? BoneFileResourceError, .invalidRequest)
+                }
+            }
+            // 精确容纳表情的窗口必须按原始 UTF-8 字节推进。
+            let emoji = try BoneStructuredFileReaders.readOfficeText(at: url, fileExtension: "docx", offset: 4, maximumBytes: 4)
+            XCTAssertEqual(emoji.text, "😀")
+            XCTAssertEqual(emoji.nextOffset, 8)
+            // 从头读取并截在表情内部时，返回此前完整字符且偏移指向表情开头。
+            for budget in 5...7 {
+                // 预算包含 ASCII 与中文，但不足以返回后续完整表情。
+                let page = try BoneStructuredFileReaders.readOfficeText(at: url, fileExtension: "docx", maximumBytes: budget)
+                XCTAssertEqual(page.text, "A中")
+                XCTAssertEqual(page.nextOffset, 4)
+                XCTAssertLessThanOrEqual(page.text.utf8.count, budget)
+            }
+            // 最后一个非空页精确落到 EOF，不能遗漏末尾换行。
+            let tail = try BoneStructuredFileReaders.readOfficeText(at: url, fileExtension: "docx", offset: 8, maximumBytes: 2)
+            XCTAssertEqual(tail.text, "B\n")
+            XCTAssertNil(tail.nextOffset)
+            // EOF 返回合法空页；字符中间和超过 EOF 的偏移均非法。
+            let eof = try BoneStructuredFileReaders.readOfficeText(at: url, fileExtension: "docx", offset: 10, maximumBytes: 1)
+            XCTAssertEqual(eof.text, "")
+            XCTAssertNil(eof.nextOffset)
+            for offset in [2, 3, 5, 6, 7, 11, Int.max] {
+                XCTAssertThrowsError(try BoneStructuredFileReaders.readOfficeText(at: url, fileExtension: "docx", offset: offset, maximumBytes: 4)) { error in
+                    XCTAssertEqual(error as? BoneFileResourceError, .invalidRequest)
+                }
+            }
+        }
+    }
+
+    /// Office 完整 XML 读取可跨公开分页上限，仍在收集前执行独立展开预算。
+    func testOfficeEntireEntryPreservesLargeXMLAndBudget() async throws {
+        // XML 大于一个公开页，确保结构化解析收到文档闭合标签。
+        let text = String(repeating: "中😀", count: 12_000)
+        // 只包含一个段落，避免结构元素数量干扰字节预算断言。
+        let xml = Data("<w:document xmlns:w=\"urn:word\"><w:body><w:p><w:r><w:t>\(text)</w:t></w:r></w:p></w:body></w:document>".utf8)
+        // 用 raw deflate 的 stored block 编码大 XML，避免额外压缩依赖和不稳定压缩比。
+        var deflated = Data()
+        // 每个 stored block 的长度上限为 UInt16.max。
+        var position = 0
+        while position < xml.count {
+            // 当前块长度和反码构成 deflate 必需的 LEN/NLEN 字段。
+            let count = min(65_535, xml.count - position)
+            // 保存长度反码，所有转换均限制在一个字节内。
+            let complement = UInt16(count) ^ UInt16.max
+            deflated.append(position + count == xml.count ? 0x01 : 0x00)
+            deflated.append(contentsOf: [UInt8(count & 0xFF), UInt8(count >> 8), UInt8(complement & 0xFF), UInt8(complement >> 8)])
+            deflated.append(xml[position..<(position + count)])
+            position += count
+        }
+        // 同一大 XML 同时覆盖 ZIP stored 与 deflate 两条完整读取链路。
+        for archive in [makeStoredZIP(name: "word/document.xml", data: xml),
+                        makeDeflatedZIP(name: "word/document.xml", data: xml, compressedData: deflated)] {
+            try await withSource(archive) { url in
+                XCTAssertEqual(try BoneFileArchiveReader.readEntireEntry(at: url, name: "word/document.xml", maximumBytes: xml.count), xml)
+                XCTAssertThrowsError(try BoneFileArchiveReader.readEntireEntry(at: url, name: "word/document.xml", maximumBytes: xml.count - 1)) { error in
+                    XCTAssertEqual(error as? BoneFileResourceError, .capacityExceeded)
+                }
+                // 结构化入口必须使用相同的完整读取链路。
+                let structure = try BoneStructuredFileReaders.readOfficeStructure(at: url, fileExtension: "docx")
+                XCTAssertEqual(structure.paragraphs.map(\.text), [text])
+                XCTAssertThrowsError(try BoneFileArchiveReader.readEntry(at: url, name: "word/document.xml", maximumBytes: xml.count)) { error in
+                    XCTAssertEqual(error as? BoneFileResourceError, .invalidRequest)
+                }
+            }
+        }
+    }
+
+    /// 内部完整读取沿用 deflate 校验，并拒绝预算不足及 stored 尾部 CRC 损坏。
+    func testOfficeEntireEntryRetainsArchiveValidation() async throws {
+        // 复用现有固定 deflate 夹具，确认完整读取没有另建未校验的解压路径。
+        let body = Data("archive body".utf8)
+        try await withSource(makeDeflatedZIP(name: "word/document.xml", data: body)) { url in
+            XCTAssertEqual(try BoneFileArchiveReader.readEntireEntry(at: url, name: "word/document.xml", maximumBytes: body.count), body)
+            XCTAssertThrowsError(try BoneFileArchiveReader.readEntireEntry(at: url, name: "word/document.xml", maximumBytes: body.count - 1)) { error in
+                XCTAssertEqual(error as? BoneFileResourceError, .capacityExceeded)
+            }
+        }
+        // 大小相同但 CRC 不同的声明必须被真实 deflate 输出校验拒绝。
+        try await withSource(makeDeflatedZIP(name: "word/document.xml", data: Data("ARCHIVE BODY".utf8))) { url in
+            XCTAssertThrowsError(try BoneFileArchiveReader.readEntireEntry(at: url, name: "word/document.xml", maximumBytes: body.count)) { error in
+                XCTAssertEqual(error as? BoneFileResourceError, .parseFailed)
+            }
+        }
+        // 损坏第二个公开页中的字节，完整收集也必须校验整条 CRC。
+        var archive = makeStoredZIP(name: "word/document.xml", data: Data(repeating: 65, count: 70_000))
+        archive[30 + "word/document.xml".utf8.count + 69_999] ^= 0x01
+        try await withSource(archive) { url in
+            XCTAssertThrowsError(try BoneFileArchiveReader.readEntireEntry(at: url, name: "word/document.xml", maximumBytes: 70_000)) { error in
+                XCTAssertEqual(error as? BoneFileResourceError, .parseFailed)
+            }
+        }
+        try await withSource(makeStoredZIP(name: "../escape.xml", data: body)) { url in
+            XCTAssertThrowsError(try BoneFileArchiveReader.readEntireEntry(at: url, name: "../escape.xml", maximumBytes: body.count)) { error in
+                XCTAssertEqual(error as? BoneFileResourceError, .archiveUnsafe)
             }
         }
     }

@@ -13,20 +13,43 @@ public actor BoneFileResourceStore {
     public static let maximumNameBytes = 256
     public static let maximumChunkBytes = 65_536
 
-    private let root: URL
-    private let blobs: URL
-    private let metadata: URL
-    private let views: URL
-    /// 当前进程已经完成完整性校验的 blob；新进程首次恢复仍会重新校验。
-    private var verifiedDigests: Set<String> = []
+    /// 统一持久路径、提交互斥与引用计量，不参与模型授权。
+    private let storage: BoneFileResourceStorage
+    /// 仅缓存本实例已验证的文件身份；快照被替换、改写或重新打开 Store 后重新校验。
+    private var verifiedDigests: [String: BoneFileResourceStorage.BlobIdentity] = [:]
 
     /// 创建应用私有资源存储；调用方必须传入应用私有且可持久化的目录。
     /// - Parameter directory: 存储根目录，不应是用户可写的共享目录。
     public init(directory: URL) {
-        root = directory
-        blobs = directory.appendingPathComponent("blobs", isDirectory: true)
-        metadata = directory.appendingPathComponent("metadata", isDirectory: true)
-        views = directory.appendingPathComponent("views", isDirectory: true)
+        self.init(directory: directory, maximumStorageBytes: nil)
+    }
+
+    /// 创建带持久化逻辑字节配额的 Store；同目录所有写入方应采用相同上限。
+    /// - Parameters:
+    ///   - directory: 应用私有的资源目录。
+    ///   - maximumStorageBytes: 原文、派生视图与元数据的总上限；nil 不限制，负数拒绝导入。
+    public init(directory: URL, maximumStorageBytes: Int?) {
+        storage = BoneFileResourceStorage(root: directory, maximumBytes: maximumStorageBytes)
+    }
+
+    /// 扫描受管目录，返回含未引用文件的逻辑字节统计，不读取文件正文。
+    public func storageUsage() throws -> BoneFileResourceStorageUsage {
+        try storage.withLock { try storage.inventory().usage }
+    }
+
+    /// 显式回收没有任何元数据引用的受管原文与派生视图，不推断宿主会话是否过期。
+    /// - Returns: 成功移除的逻辑字节数，不等于磁盘可用空间增量。
+    @discardableResult
+    public func collectGarbage() throws -> Int {
+        try storage.withLock {
+            // 全部引用解析成功后才能删除，避免因个别记录不可读误删共享文件。
+            let inventory = try storage.inventory()
+            for url in inventory.orphans {
+                try Task.checkCancellation()
+                try storage.deleteFile(url)
+            }
+            return inventory.usage.reclaimableBytes
+        }
     }
 
     /// 导入文件、生成内容寻址原始快照，并在文本场景下生成 UTF-8 派生视图。
@@ -62,60 +85,33 @@ public actor BoneFileResourceStore {
         }
         guard resolvedKind == .text || encoding == .automatic else { throw BoneFileResourceError.invalidRequest }
         let displayName = try Self.validatedName(name ?? source.lastPathComponent)
-        try prepareDirectories()
+        try storage.prepareForImport()
 
         let staging = try Self.makeTemporaryFile(prefix: "bone-resource-")
         defer { _ = close(staging.fd); try? FileManager.default.removeItem(at: staging.url) }
         let digestAndCount = try Self.copyAndHash(input: input, output: staging.fd, limit: maximumBytes)
         let sha256 = digestAndCount.digest
-        let blobURL = blobs.appendingPathComponent(sha256 + ".blob", isDirectory: false)
-        let blobAlreadyExisted = FileManager.default.fileExists(atPath: blobURL.path)
-        if !blobAlreadyExisted {
-            try Self.move(staging.url, to: blobURL)
+        // 大文件校验和转码只操作私有临时快照，不占用同目录提交锁。
+        let normalized = resolvedKind == .text
+            ? try Self.normalizeText(source: staging.url, requested: encoding, maximumBytes: maximumBytes) : nil
+        defer { if let url = normalized?.url { try? FileManager.default.removeItem(at: url) } }
+        // 存储方式不进入版本摘要，原有引用和 UTF-8 字节游标保持不变。
+        let version = Self.resourceVersion(sha256: sha256, kind: resolvedKind, encoding: normalized?.encoding ?? .automatic)
+        let reference = try BoneFileResourceReference(id: sha256, version: version, sha256: sha256,
+                                                       byteCount: digestAndCount.byteCount, kind: resolvedKind)
+        let token = normalized.map { text in
+            text.url == nil ? storage.originalTextToken(reference) : sha256 + "-" + text.encoding.rawValue
         }
-
-        let id = sha256
-        var createdNormalizedViewURL: URL?
-        do {
-            var originalEncoding: BoneFileResourceEncoding?
-            var normalizedCount: Int?
-            var normalizedToken: String?
-            // 记录实际用于生成规范化视图的编码，非文本资源保持 automatic。
-            var resolvedEncoding: BoneFileResourceEncoding = .automatic
-            if resolvedKind == .text {
-                let normalized = try Self.normalizeText(source: blobURL, requested: encoding, maximumBytes: maximumBytes)
-                let token = sha256 + "-" + normalized.encoding.rawValue
-                let normalizedURL = views.appendingPathComponent(token + ".utf8", isDirectory: false)
-                if !FileManager.default.fileExists(atPath: normalizedURL.path) {
-                    try Self.move(normalized.url, to: normalizedURL)
-                    createdNormalizedViewURL = normalizedURL
-                } else {
-                    try? FileManager.default.removeItem(at: normalized.url)
-                }
-                originalEncoding = normalized.encoding
-                normalizedCount = normalized.byteCount
-                normalizedToken = token
-                resolvedEncoding = normalized.encoding
-            }
-            let version = Self.resourceVersion(sha256: sha256, kind: resolvedKind, encoding: resolvedEncoding)
-            let reference = try BoneFileResourceReference(id: id, version: version, sha256: sha256,
-                                                           byteCount: digestAndCount.byteCount, kind: resolvedKind)
-            // 先构造完整 metadata，再一次性写入版本绑定的路径。
-            let value = try BoneFileResourceMetadata(name: displayName, reference: reference,
-                                                     originalEncoding: originalEncoding,
-                                                     normalizedUTF8ByteCount: normalizedCount,
-                                                     normalizedTextPathToken: normalizedToken)
-            _ = try Self.writeMetadata(value, to: metadataURL(for: reference))
-            return value
-        } catch {
-            // 新建 blob 在解析失败且没有其他 metadata 引用时立即回收，避免留下半成品快照。
-            if let createdNormalizedViewURL {
-                try? FileManager.default.removeItem(at: createdNormalizedViewURL)
-            }
-            if !blobAlreadyExisted && !hasMetadataReference(sha256) {
-                try? FileManager.default.removeItem(at: blobURL)
-            }
-            throw error
+        let value = try BoneFileResourceMetadata(name: displayName, reference: reference,
+                                                 originalEncoding: normalized?.encoding,
+                                                 normalizedUTF8ByteCount: normalized?.byteCount,
+                                                 normalizedTextPathToken: token)
+        return try storage.withLock {
+            // 重复导入也要检查磁盘上的旧原文，不能将新来源的摘要当成旧文件的校验结果。
+            let blob = storage.blobURL(for: reference)
+            let exists = try storage.fileSize(blob) != nil
+            if exists, try Self.fileDigest(at: blob) != sha256 { throw BoneFileResourceError.expired }
+            return try storage.publish(value, original: exists ? nil : staging.url, view: normalized?.url)
         }
     }
 
@@ -123,24 +119,12 @@ public actor BoneFileResourceStore {
     /// - Parameter reference: 之前签发的资源引用。
     /// - Returns: 当前存储中与引用完全一致的元数据。
     public func restore(_ reference: BoneFileResourceReference) throws -> BoneFileResourceMetadata {
-        let data = (try? Data(contentsOf: metadataURL(for: reference), options: [.mappedIfSafe]))
-            ?? (try? Data(contentsOf: kindMetadataURL(for: reference), options: [.mappedIfSafe]))
-            ?? (try? Data(contentsOf: legacyMetadataURL(for: reference), options: [.mappedIfSafe]))
-        guard let data,
-              let value = try? JSONDecoder().decode(BoneFileResourceMetadata.self, from: data),
-              value.reference == reference,
-              FileManager.default.fileExists(atPath: blobURL(for: reference).path) else {
-            throw BoneFileResourceError.expired
-        }
-        if !verifiedDigests.contains(reference.sha256) {
+        let (value, identity) = try storage.restore(reference)
+        if verifiedDigests[reference.sha256] != identity {
             guard try Self.fileDigest(at: blobURL(for: reference)) == reference.sha256 else {
                 throw BoneFileResourceError.expired
             }
-            verifiedDigests.insert(reference.sha256)
-        }
-        if reference.kind == .text, let token = value.normalizedTextPathToken,
-           !FileManager.default.fileExists(atPath: views.appendingPathComponent(token + ".utf8").path) {
-            throw BoneFileResourceError.expired
+            verifiedDigests[reference.sha256] = identity
         }
         return value
     }
@@ -304,14 +288,14 @@ public actor BoneFileResourceStore {
         guard reference.kind == .text else { throw BoneFileResourceError.unsupportedFormat }
         guard (4...65_536).contains(maximumBytes) else { throw BoneFileResourceError.invalidRequest }
         let metadata = try restore(reference)
-        guard let token = metadata.normalizedTextPathToken, let count = metadata.normalizedUTF8ByteCount else {
+        guard let count = metadata.normalizedUTF8ByteCount else {
             throw BoneFileResourceError.invalidReference
         }
         guard offset >= 0, offset <= count else { throw BoneToolTextResourceError.invalidReadRequest }
         let normalizedReference = try BoneToolTextResourceReference(
             id: reference.id, version: reference.version, utf8ByteCount: count
         )
-        let fd = open(views.appendingPathComponent(token + ".utf8").path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+        let fd = open(try storage.textURL(for: metadata).path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
         guard fd >= 0 else { throw BoneFileResourceError.unavailable }
         defer { _ = close(fd) }
         let requested = min(maximumBytes, count - offset)
@@ -336,107 +320,11 @@ public actor BoneFileResourceStore {
     /// 删除一个持久资源及其派生文本视图；调用方应先撤销会话引用。
     /// - Parameter reference: 要删除的精确资源版本。
     public func remove(_ reference: BoneFileResourceReference) throws {
-        let value = try restore(reference)
-        try? FileManager.default.removeItem(at: metadataURL(for: reference))
-        removeMetadataIfMatching(kindMetadataURL(for: reference), reference: reference)
-        removeMetadataIfMatching(legacyMetadataURL(for: reference), reference: reference)
-        if let token = value.normalizedTextPathToken, !isViewReferenced(token, excluding: reference) {
-            try? FileManager.default.removeItem(at: views.appendingPathComponent(token + ".utf8"))
+        try storage.withLock {
+            _ = try restore(reference)
+            try storage.remove(reference)
         }
-        if !isMetadataReferenced(reference.sha256, excluding: reference) {
-            try? FileManager.default.removeItem(at: blobURL(for: reference))
-        }
-        verifiedDigests.remove(reference.sha256)
-    }
-
-    /// 返回带资源版本的 metadata 文件位置，确保同一字节的不同解析视图可以共存。
-    /// - Parameter reference: 需要定位的资源引用。
-    /// - Returns: 当前版本 metadata 的私有文件 URL。
-    private func metadataURL(for reference: BoneFileResourceReference) -> URL {
-        metadata.appendingPathComponent(reference.sha256 + "-" + reference.kind.rawValue + "-" + reference.version + ".json",
-                                         isDirectory: false)
-    }
-
-    /// 返回当前版本方案的兼容路径，用于恢复已写入的 kind 隔离 metadata。
-    /// - Parameter reference: 需要定位的资源引用。
-    /// - Returns: 兼容 metadata 的私有文件 URL。
-    private func kindMetadataURL(for reference: BoneFileResourceReference) -> URL {
-        metadata.appendingPathComponent(reference.sha256 + "-" + reference.kind.rawValue + ".json",
-                                         isDirectory: false)
-    }
-
-    /// 返回旧版本 metadata 文件位置，用于兼容已有 v1 资源存档。
-    /// - Parameter reference: 需要兼容恢复的资源引用。
-    /// - Returns: 旧版 metadata 的私有文件 URL。
-    private func legacyMetadataURL(for reference: BoneFileResourceReference) -> URL {
-        metadata.appendingPathComponent(reference.sha256 + ".json", isDirectory: false)
-    }
-
-    /// 删除兼容路径上的 metadata，仅在其内容仍属于目标引用时执行。
-    /// - Parameters:
-    ///   - url: 需要检查的 metadata 路径。
-    ///   - reference: 要删除的精确资源引用。
-    private func removeMetadataIfMatching(_ url: URL, reference: BoneFileResourceReference) {
-        guard let data = try? Data(contentsOf: url),
-              let value = try? JSONDecoder().decode(BoneFileResourceMetadata.self, from: data),
-              value.reference == reference else { return }
-        try? FileManager.default.removeItem(at: url)
-    }
-
-    /// 检查指定原始摘要是否已经被任意 metadata 引用。
-    /// - Parameter sha256: 原始 blob 的内容摘要。
-    /// - Returns: 至少存在一份有效 metadata 引用时返回 true。
-    private func hasMetadataReference(_ sha256: String) -> Bool {
-        guard let urls = try? FileManager.default.contentsOfDirectory(at: metadata,
-                                                                        includingPropertiesForKeys: nil) else {
-            return false
-        }
-        for url in urls where url.pathExtension == "json" {
-            guard let data = try? Data(contentsOf: url),
-                  let metadataValue = try? JSONDecoder().decode(BoneFileResourceMetadata.self, from: data) else { continue }
-            if metadataValue.reference.sha256 == sha256 { return true }
-        }
-        return false
-    }
-
-    /// 检查是否仍有其他 metadata 引用同一原始 blob。
-    /// - Parameters:
-    ///   - sha256: 原始 blob 的内容摘要。
-    ///   - reference: 当前准备删除的引用。
-    /// - Returns: 仍被其他有效 metadata 引用时返回 true。
-    private func isMetadataReferenced(_ sha256: String, excluding reference: BoneFileResourceReference) -> Bool {
-        guard let urls = try? FileManager.default.contentsOfDirectory(at: metadata,
-                                                                        includingPropertiesForKeys: nil) else {
-            return false
-        }
-        for url in urls where url.pathExtension == "json" {
-            guard let data = try? Data(contentsOf: url),
-                  let metadataValue = try? JSONDecoder().decode(BoneFileResourceMetadata.self, from: data),
-                  metadataValue.reference.sha256 == sha256,
-                  metadataValue.reference != reference else { continue }
-            return true
-        }
-        return false
-    }
-
-    /// 检查是否仍有其他文本 metadata 使用同一个规范化视图文件。
-    /// - Parameters:
-    ///   - token: 规范化视图内部 token。
-    ///   - reference: 当前准备删除的引用。
-    /// - Returns: 仍有其他引用使用该视图时返回 true。
-    private func isViewReferenced(_ token: String, excluding reference: BoneFileResourceReference) -> Bool {
-        guard let urls = try? FileManager.default.contentsOfDirectory(at: metadata,
-                                                                        includingPropertiesForKeys: nil) else {
-            return false
-        }
-        for url in urls where url.pathExtension == "json" {
-            guard let data = try? Data(contentsOf: url),
-                  let metadataValue = try? JSONDecoder().decode(BoneFileResourceMetadata.self, from: data),
-                  metadataValue.reference != reference,
-                  metadataValue.normalizedTextPathToken == token else { continue }
-            return true
-        }
-        return false
+        verifiedDigests.removeValue(forKey: reference.sha256)
     }
 
     /// 根据原始摘要、资源类型和实际解析编码生成稳定资源版本。
@@ -452,16 +340,7 @@ public actor BoneFileResourceStore {
     }
 
     private func blobURL(for reference: BoneFileResourceReference) -> URL {
-        blobs.appendingPathComponent(reference.sha256 + ".blob", isDirectory: false)
-    }
-
-    private func prepareDirectories() throws {
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true,
-                                                 attributes: [.posixPermissions: 0o700])
-        for directory in [blobs, metadata, views] {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
-                                                     attributes: [.posixPermissions: 0o700])
-        }
+        storage.blobURL(for: reference)
     }
 
     private static func validatedName(_ name: String) throws -> String {
@@ -619,12 +498,12 @@ public actor BoneFileResourceStore {
     /// 创建应用临时目录内的私有 staging 文件；调用方负责在失败时关闭并删除。
     /// - Parameter prefix: 临时文件名前缀。
     /// - Returns: 已打开的文件描述符和路径。
-    private static func makeTemporaryFile(prefix: String) throws -> (fd: Int32, url: URL) {
+    static func makeTemporaryFile(prefix: String) throws -> (fd: Int32, url: URL) {
         let directory = FileManager.default.temporaryDirectory
         var path = Array(directory.appendingPathComponent(prefix + "XXXXXX").path.utf8CString)
         let fd = mkstemp(&path)
         guard fd >= 0 else { throw BoneFileResourceError.unavailable }
-        let url = URL(fileURLWithPath: String(cString: path))
+        let url = URL(fileURLWithFileSystemRepresentation: path, isDirectory: false, relativeTo: nil)
         guard fcntl(fd, F_SETFD, FD_CLOEXEC) != -1 else {
             _ = close(fd)
             try? FileManager.default.removeItem(at: url)
@@ -671,9 +550,9 @@ public actor BoneFileResourceStore {
     ///   - source: 已完成内容寻址复制的原始快照。
     ///   - requested: 用户选择的编码。
     ///   - maximumBytes: 规范化后 UTF-8 字节上限。
-    /// - Returns: 实际编码和临时 UTF-8 文件信息。
+    /// - Returns: 实际编码、规范化长度和可选派生文件；无 BOM 的 UTF-8 直接复用已验证原文。
     private static func normalizeText(source: URL, requested: BoneFileResourceEncoding,
-                                      maximumBytes: Int) throws -> (encoding: BoneFileResourceEncoding, byteCount: Int, url: URL) {
+                                      maximumBytes: Int) throws -> (encoding: BoneFileResourceEncoding, byteCount: Int, url: URL?) {
         let input = open(source.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
         guard input >= 0 else { throw BoneFileResourceError.unavailable }
         defer { _ = close(input) }
@@ -707,7 +586,9 @@ public actor BoneFileResourceStore {
             foundationEncoding = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(cfEncoding))
         case .automatic: throw BoneFileResourceError.invalidEncoding
         }
-        let staging = try makeTemporaryFile(prefix: "bone-text-normalized-")
+        // 无需去 BOM 或转码时只验证每个完整前缀，不创建、写入或链接第二个文件。
+        let staging = encoding == .utf8 && skip == 0 ? nil : try makeTemporaryFile(prefix: "bone-text-normalized-")
+        defer { if let staging { _ = close(staging.fd) } }
         do {
             var inputOffset = skip
             var normalizedCount = 0
@@ -725,6 +606,10 @@ public actor BoneFileResourceStore {
                 pending.append(sourceBuffer.prefix(n))
                 let decoded = try decodeCompletePrefix(pending, encoding: foundationEncoding)
                 pending = decoded.remainder
+                guard let staging else {
+                    normalizedCount = inputOffset
+                    continue
+                }
                 let bytes = Data(decoded.text.utf8)
                 guard bytes.count <= maximumBytes - normalizedCount else { throw BoneFileResourceError.capacityExceeded }
                 var written = 0
@@ -740,11 +625,9 @@ public actor BoneFileResourceStore {
                 normalizedCount += bytes.count
             }
             guard pending.isEmpty else { throw BoneFileResourceError.invalidEncoding }
-            _ = close(staging.fd)
-            return (encoding, normalizedCount, staging.url)
+            return (encoding, normalizedCount, staging?.url)
         } catch {
-            _ = close(staging.fd)
-            try? FileManager.default.removeItem(at: staging.url)
+            if let staging { try? FileManager.default.removeItem(at: staging.url) }
             throw error
         }
     }
@@ -778,6 +661,7 @@ public actor BoneFileResourceStore {
         var offset = 0
         var hasher = SHA256()
         while true {
+            try Task.checkCancellation()
             let n = buffer.withUnsafeMutableBytes { pread(fd, $0.baseAddress!, $0.count, off_t(offset)) }
             if n < 0 && errno == EINTR { continue }
             guard n >= 0 else { throw BoneFileResourceError.unavailable }
@@ -786,41 +670,6 @@ public actor BoneFileResourceStore {
             offset += n
         }
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
-    }
-
-    /// 原子地把 staging 文件移动到内容寻址目录；目标已存在时保留先到版本。
-    /// - Parameters:
-    ///   - source: staging 路径。
-    ///   - destination: 私有存储目标路径。
-    private static func move(_ source: URL, to destination: URL) throws {
-        do {
-            try FileManager.default.moveItem(at: source, to: destination)
-            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destination.path)
-        } catch CocoaError.fileWriteFileExists {
-            try? FileManager.default.removeItem(at: source)
-        } catch {
-            throw BoneFileResourceError.unavailable
-        }
-    }
-
-    /// 原子写入并限制 metadata 文件权限。
-    /// - Parameters:
-    ///   - value: 需要保存的 Codable 元数据。
-    ///   - destination: 私有 metadata 路径。
-    /// - Returns: 写入的稳定 JSON 字节。
-    private static func writeMetadata<T: Encodable>(_ value: T, to destination: URL) throws -> Data {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        let data = try encoder.encode(value)
-        let temporary = destination.deletingLastPathComponent().appendingPathComponent("." + UUID().uuidString + ".tmp")
-        do {
-            try data.write(to: temporary, options: [.atomic])
-            try move(temporary, to: destination)
-            return data
-        } catch {
-            try? FileManager.default.removeItem(at: temporary)
-            throw error
-        }
     }
 
     private static func completeUTF8Prefix(_ bytes: Data) -> Int {

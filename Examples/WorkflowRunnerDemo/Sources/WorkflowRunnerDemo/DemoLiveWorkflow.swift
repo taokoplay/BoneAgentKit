@@ -212,10 +212,10 @@ actor DemoLiveWorkflow {
         return .init(session: session, output: nil)
     }
 
-    /// 恢复等待用户的 Session，并发送用户确认后的下一轮输入。
+    /// 显式恢复暂停或等待用户的 Session，并发送用户确认后的下一轮输入。
     /// - Parameter userMessage: 用户确认后交给模型的下一轮输入。
     /// - Returns: 模型成功完成后保存的新 Session 和本轮输出。
-    /// - Throws: Session 未处于等待用户状态或恢复边界无法确认时抛出错误。
+    /// - Throws: Session 既未暂停也未等待用户，或恢复边界无法确认时抛出错误。
     func resumeRecoverableSession(userMessage: String) async throws -> DemoRecoverableAgentSessionInspection {
         try beginRecoverableOperation()
         defer { recoverableOperationInFlight = false }
@@ -224,7 +224,7 @@ actor DemoLiveWorkflow {
             throw DemoLiveWorkflowFailure.noCheckpoint
         }
         let current = try await coordinator.load(sessionID: sessionID)
-        guard current.state == .waitingForUser else { throw DemoLiveWorkflowFailure.unsafeRecovery }
+        guard current.state == .waitingForUser || current.state == .paused else { throw DemoLiveWorkflowFailure.unsafeRecovery }
         _ = try await coordinator.resume(sessionID: sessionID)
         return try await runRecoverableSessionUnchecked(userMessage: userMessage)
     }

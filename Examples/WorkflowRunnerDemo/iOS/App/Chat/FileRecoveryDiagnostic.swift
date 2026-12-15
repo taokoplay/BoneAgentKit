@@ -15,6 +15,10 @@ enum FileRecoveryDiagnostic {
             return
         }
         do {
+            if ProcessInfo.processInfo.arguments.contains("--reply-recovery-ui-test") {
+                _ = try await beginTruncatedTask(workspace)
+                return
+            }
             let original = try await prepareFailedTask(workspace)
             let transport = LiveChatUITestTransport.fileRecovery
             let beforePreview = await transport.audit().requests
@@ -122,6 +126,18 @@ enum FileRecoveryDiagnostic {
     }
 
     private static func prepareFailedTask(_ workspace: LabWorkspaceModel) async throws -> DemoImportedTextResource {
+        let original = try await beginTruncatedTask(workspace)
+        try await waitUntilIdle(workspace)
+        try check(workspace.chat.failureDiagnostic?.code == .outputTruncated && workspace.chat.needsNewConversation, 5)
+        try check(workspace.chat.failedTask?.materials.resourceIDs == [original.id], 6)
+        try check(workspace.chat.failedTask?.text == DemoFileRecoveryFixture.question, 7)
+        try check(workspace.chat.unfinishedReply == DemoFileRecoveryFixture.partial, 8)
+        try check(workspace.chat.messages.count == 3 && !workspace.chat.messages.contains { $0.text == DemoFileRecoveryFixture.partial }, 9)
+        return original
+    }
+
+    /// 导入自建文件，发起会在旧输出上限处截断的第二轮请求。
+    private static func beginTruncatedTask(_ workspace: LabWorkspaceModel) async throws -> DemoImportedTextResource {
         try workspace.store.save(DemoFileRecoveryFixture.settings, apiKey: DemoFileRecoveryFixture.key)
         workspace.clearSelection()
         workspace.selectResources()
@@ -134,12 +150,6 @@ enum FileRecoveryDiagnostic {
         try check(workspace.chat.messages.first?.resourceIDs == [original.id] && workspace.chat.errorMessage == nil, 4)
         workspace.taskText = DemoFileRecoveryFixture.question
         workspace.performChatAction()
-        try await waitUntilIdle(workspace)
-        try check(workspace.chat.failureDiagnostic?.code == .outputTruncated && workspace.chat.needsNewConversation, 5)
-        try check(workspace.chat.failedTask?.materials.resourceIDs == [original.id], 6)
-        try check(workspace.chat.failedTask?.text == DemoFileRecoveryFixture.question, 7)
-        try check(workspace.chat.unfinishedReply == DemoFileRecoveryFixture.partial, 8)
-        try check(workspace.chat.messages.count == 3 && !workspace.chat.messages.contains { $0.text == DemoFileRecoveryFixture.partial }, 9)
         return original
     }
     private static func verifyRetainedTaskSwap() async throws {

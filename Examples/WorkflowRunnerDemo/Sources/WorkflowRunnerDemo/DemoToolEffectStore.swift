@@ -3,9 +3,14 @@ import BoneAgentKit
 import BoneAgentTools
 
 struct DemoToolAuthorizationRequest: Identifiable, Sendable {
+    /// 只描述用户正在确认的范围，不代替逐次绑定的工具授权凭证。
+    enum Scope: Sendable { case singleCall, taskNetwork }
+
     let id: UUID
     let title: String
     let detail: String
+    /// 独立调用默认只确认一次操作；仅任务联网确认明确指定任务范围。
+    var scope: Scope = .singleCall
 }
 
 /// PDF 密码请求只携带展示文案和一次性请求身份，不携带资源正文或历史密码。

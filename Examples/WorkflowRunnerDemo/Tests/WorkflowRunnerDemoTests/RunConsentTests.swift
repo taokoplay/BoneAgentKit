@@ -24,6 +24,7 @@ struct RunConsentTests {
         #expect(await approvals.requests.count == 1)
         #expect(await web.count == 3)
         let request = try #require(await approvals.requests.first)
+        #expect(request.scope == .taskNetwork)
         #expect(request.title == "允许本次任务联网？")
         #expect(request.detail.contains("example.com") && request.detail.contains("example.org") && request.detail.contains("Brave"))
         let second = try await session.send("第二轮")
@@ -32,6 +33,18 @@ struct RunConsentTests {
         #expect(await web.count == 4)
         #expect(await provider.count == 6)
         #expect(await session.failureDiagnostic() == nil)
+    }
+
+    /// 无任务作用域的独立网页读取只能展示单次授权，每次都必须重新询问。
+    @Test func standaloneFetchPromptsForEachCall() async throws {
+        // 使用未启动任务的授权器，记录两次独立调用发出的请求。
+        let consent = DemoNetworkConsent()
+        let approvals = RunConsentApprovals()
+        for _ in 0..<2 {
+            try await consent.authorize(tool: .webFetch, target: "https://example.com/article",
+                webHost: "example.com", fallbackTitle: "读取网页", searchProvider: "", handlers: approvals.handlers)
+        }
+        #expect(await approvals.requests.map(\.scope) == [.singleCall, .singleCall])
     }
 
     @Test func repeatingNetworkToolStopsWithOneApprovalAndSpecificStepReason() async throws {

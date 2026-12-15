@@ -19,6 +19,12 @@ struct LiveToolInteractionSheet: View {
         return false
     }
 
+    /// 输出恢复面板只展示当前请求的两个额度和选择操作。
+    private var isOutputRecovery: Bool {
+        if case .outputRecovery = request.content { return true }
+        return false
+    }
+
     var body: some View {
         NavigationStack {
             Form {
@@ -29,11 +35,15 @@ struct LiveToolInteractionSheet: View {
                     authorizationForm(authorization)
                 case .pdfPassword(let passwordRequest):
                     pdfPasswordForm(passwordRequest)
+                case .outputRecovery(let previousLimit, let retryLimit):
+                    outputRecoveryForm(previousLimit: previousLimit, retryLimit: retryLimit)
                 }
             }
             .disabled(model.pending?.id != request.id)
-            .accessibilityIdentifier(isQuestion ? "toolQuestionSheet" : (isPDFPassword ? "pdfPasswordSheet" : "toolAuthorizationSheet"))
-            .navigationTitle(isQuestion ? "回答问题" : (isPDFPassword ? "输入 PDF 密码" : "确认工具调用"))
+            .accessibilityIdentifier(isOutputRecovery ? "outputRecoverySheet" :
+                (isQuestion ? "toolQuestionSheet" : (isPDFPassword ? "pdfPasswordSheet" : "toolAuthorizationSheet")))
+            .navigationTitle(isOutputRecovery ? "继续生成回复" :
+                (isQuestion ? "回答问题" : (isPDFPassword ? "输入 PDF 密码" : "确认工具调用")))
             .navigationBarTitleDisplayMode(.inline)
             .scrollDismissesKeyboard(.interactively)
             .toolbar {
@@ -182,8 +192,27 @@ struct LiveToolInteractionSheet: View {
         }
     }
 
+    /// 展示已发生的截断及本次单独使用的较高上限。
+    private func outputRecoveryForm(previousLimit: Int, retryLimit: Int) -> some View {
+        Section {
+            Text("回复在 \(previousLimit) Token 时被截断。继续生成会使用已经取得的工具结果，并将本次上限提高到 \(retryLimit) Token。")
+                .fixedSize(horizontal: false, vertical: true)
+            Button("继续生成") { model.resolveOutputRecovery(true, requestID: request.id) }
+                .buttonStyle(.borderedProminent)
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .accessibilityIdentifier("continueTruncatedOutput")
+            Button("暂不继续", role: .cancel) { model.resolveOutputRecovery(false, requestID: request.id) }
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .accessibilityIdentifier("declineTruncatedOutput")
+        } footer: {
+            Text("继续生成会向当前模型发送一次请求，并计入本轮用量。")
+        }
+    }
+
     @ViewBuilder
     private func authorizationForm(_ authorization: DemoToolAuthorizationRequest) -> some View {
+        // 任务内可复用的是指定范围的联网同意，单次操作仍需单独确认。
+        let taskNetwork = authorization.scope == .taskNetwork
         Section {
             Text(authorization.title).font(.headline)
             Text(authorization.detail)
@@ -192,25 +221,29 @@ struct LiveToolInteractionSheet: View {
         } header: {
             Text("核对本次请求与目标")
         } footer: {
-            Text("请核对实际地址、搜索服务和查询内容。请求会发送至对应网站或服务，结果会回传当前模型；API 搜索可能计费。")
+            if taskNetwork {
+                Text("请核对网站和搜索服务。联网结果会回传当前模型。")
+            }
         }
         Section {
             Button {
                 model.authorize(true, requestID: request.id)
             } label: {
-                Text("允许本次调用").frame(maxWidth: .infinity, minHeight: 44)
+                Text(taskNetwork ? "允许本次任务联网" : "允许本次调用").frame(maxWidth: .infinity, minHeight: 44)
             }
             .buttonStyle(.borderedProminent)
             .accessibilityIdentifier("toolAuthorizationAllow")
             Button(role: .cancel) {
                 model.authorize(false, requestID: request.id)
             } label: {
-                Text("拒绝本次调用").frame(maxWidth: .infinity, minHeight: 44)
+                Text(taskNetwork ? "拒绝本次任务联网" : "拒绝本次调用").frame(maxWidth: .infinity, minHeight: 44)
             }
             .buttonStyle(.bordered)
             .accessibilityIdentifier("toolAuthorizationDeny")
         } footer: {
-            Text("仅授权本次展示的调用，不会缓存授权，也不会授权其他工具。关闭此页或超时不会视为允许。")
+            Text(taskNetwork
+                 ? "仅限上方列出的范围，下次发送时需重新确认。关闭此页或超时不会视为允许。"
+                 : "仅授权本次展示的调用，不会缓存授权，也不会授权其他工具。关闭此页或超时不会视为允许。")
         }
     }
 

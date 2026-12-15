@@ -437,7 +437,7 @@ struct LiveChatView: View {
                     Text("模型最大输出：\(capacity.maximumOutputTokens.map { String($0) } ?? "未知") Token；本次使用 \(diagnostic.maximumReplyTokens) Token。")
                         .font(.footnote).foregroundStyle(.secondary)
                     if capacity.outputIncludesThinking {
-                        Text("该型号的思考与正文共用输出预算，默认深度思考可能先耗尽 1024 Token。上下文压缩不会提高输出预算。")
+                        Text("该型号的思考与正文共用本次 \(diagnostic.maximumReplyTokens) Token 的输出预算。")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
                     if let output = capacity.recommendedOutputTokens, let window = capacity.contextWindowTokens {

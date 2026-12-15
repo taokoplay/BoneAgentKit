@@ -8,7 +8,9 @@ extension XCUIApplication {
         XCTAssertTrue(key.waitForExistence(timeout: 10))
         key.tap()
         key.typeText(apiKey)
-        buttons["dismissSettingsKeyboard"].tap()
+        // 焦点已移走时工具栏会自动收起，后续仍须从账号列表选中精确型号。
+        let dismiss = buttons["dismissSettingsKeyboard"]
+        if dismiss.exists && dismiss.isHittable { dismiss.tap() }
         buttons["chooseSDKModel"].tap()
         // 确认点选的是发现结果，并校验返回设置页后 ID 已写入草稿。
         let row = buttons["sdkModel_ui-discovered-model"]
@@ -26,6 +28,32 @@ extension XCUIApplication {
 
 final class BoneAgentLabUITests: XCTestCase {
     override func setUpWithError() throws { continueAfterFailure = false; executionTimeAllowance = 150 }
+
+    /// 从原生实验室入口运行同一合成文档的两组对照，并确认引用可见。
+    @MainActor
+    func testOfflineResourceCompactionComparison() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--live-chat-ui-test"]
+        app.launch()
+        app.tabBars.buttons["实验室"].tap()
+        let entry = app.buttons["resourceCompactionComparisonLab"]
+        // 工作台内容较长，短距离拖动可避开底部固定的运行按钮。
+        let start = app.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: 0.70))
+        let end = app.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: 0.48))
+        for _ in 0..<5 where !entry.isHittable {
+            start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0)
+        }
+        XCTAssertTrue(entry.isHittable)
+        entry.tap()
+        let run = app.buttons["runResourceCompactionComparison"]
+        XCTAssertTrue(run.waitForExistence(timeout: 10))
+        run.tap()
+        let outcome = app.descendants(matching: .any)["resourceCompactionComparisonOutcome"].firstMatch
+        XCTAssertTrue(outcome.waitForExistence(timeout: 20))
+        XCTAssertTrue(outcome.label.contains("两组答案与引用均通过"))
+        XCTAssertTrue(app.descendants(matching: .any)["resourceCompactionComparisonSavings"].firstMatch.exists)
+        capture("resource-compaction-comparison")
+    }
 
     @MainActor
     func testDarkModeAndLargeType() throws {

@@ -51,7 +51,38 @@ public enum BoneFileArchiveReader {
             return try readGZIP(fd: descriptor.fd, byteCount: descriptor.byteCount, name: name,
                                 offset: offset, maximumBytes: maximumBytes)
         }
-        guard name != "" else { throw BoneFileResourceError.invalidReference }
+        // ZIP 分页与 Office 解析使用同一套条目准入检查。
+        let item = try readableZIPItem(in: descriptor, named: name)
+        return try BoneFileArchivePage(entry: item.entry, offset: offset,
+                                       data: readZIPEntryData(fd: descriptor.fd, item: item,
+                                                              offset: offset, maximumBytes: maximumBytes))
+    }
+
+    /// 为 Office 收集完整 ZIP 条目；单次校验及解压，不受工具分页大小影响。
+    /// - Parameters:
+    ///   - url: 已授权的私有 ZIP 快照路径。
+    ///   - name: 包内条目名，仍须通过目录、路径和 local header 校验。
+    ///   - maximumBytes: 调用方允许的完整展开字节数，不得超过归档展开上限。
+    /// - Returns: 已验证完整大小和 CRC32 的条目字节；超过调用方预算时拒绝收集。
+    static func readEntireEntry(at url: URL, name: String, maximumBytes: Int) throws -> Data {
+        guard (1...maximumExpandedBytes).contains(maximumBytes) else {
+            throw BoneFileResourceError.invalidRequest
+        }
+        // 整次收集只持有同一个文件描述符，复用完整 ZIP 目录安全检查。
+        let descriptor = try openRegularFile(url)
+        defer { _ = close(descriptor.fd) }
+        // 在解压前应用 Office 自身更小的预算。
+        let item = try readableZIPItem(in: descriptor, named: name)
+        guard item.entry.uncompressedByteCount <= maximumBytes else {
+            throw BoneFileResourceError.capacityExceeded
+        }
+        return try readZIPEntryData(fd: descriptor.fd, item: item, offset: 0, maximumBytes: maximumBytes)
+    }
+
+    /// 按已打开的快照和条目名定位可读 ZIP 文件，统一拒绝目录、链接和加密内容。
+    private static func readableZIPItem(in descriptor: OpenFile, named name: String) throws -> ZIPItem {
+        guard !name.isEmpty else { throw BoneFileResourceError.invalidReference }
+        // parseZIP 同时校验单条、累计展开量、压缩比及所有 local header。
         let parsed = try parseZIP(fd: descriptor.fd, byteCount: descriptor.byteCount)
         guard let item = parsed.first(where: { $0.entry.name == name }) else {
             throw BoneFileResourceError.invalidReference
@@ -59,10 +90,8 @@ public enum BoneFileArchiveReader {
         guard !item.entry.isDirectory, !item.entry.isSymbolicLink else {
             throw BoneFileResourceError.archiveUnsafe
         }
-        guard !item.entry.isEncrypted else {
-            throw BoneFileResourceError.protectedContent
-        }
-        return try readZIPEntry(fd: descriptor.fd, item: item, offset: offset, maximumBytes: maximumBytes)
+        guard !item.entry.isEncrypted else { throw BoneFileResourceError.protectedContent }
+        return item
     }
 
     private struct OpenFile {
@@ -300,7 +329,14 @@ public enum BoneFileArchiveReader {
         return !components.contains("..")
     }
 
-    private static func readZIPEntry(fd: Int32, item: ZIPItem, offset: Int, maximumBytes: Int) throws -> BoneFileArchivePage {
+    /// 共用 ZIP 完整校验链路，返回由调用方限定大小的原始字节。
+    /// - Parameters:
+    ///   - fd: 快照文件描述符。
+    ///   - item: 已验证目录与 local header 的条目。
+    ///   - offset: 展开字节起点。
+    ///   - maximumBytes: 返回预算，由公开分页或内部完整收集入口分别约束。
+    /// - Returns: 完成整条 CRC 校验后的字节窗口。
+    private static func readZIPEntryData(fd: Int32, item: ZIPItem, offset: Int, maximumBytes: Int) throws -> Data {
         let entry = item.entry
         guard offset <= entry.uncompressedByteCount else { throw BoneFileResourceError.invalidRequest }
         let requested = min(maximumBytes, entry.uncompressedByteCount - offset)
@@ -308,7 +344,7 @@ public enum BoneFileArchiveReader {
         case 0:
             try validateStoredEntry(fd: fd, item: item)
             let data = requested == 0 ? Data() : try readBytes(fd: fd, offset: item.dataOffset + offset, count: requested)
-            return try BoneFileArchivePage(entry: entry, offset: offset, data: data)
+            return data
         case 8:
             return try inflateEntry(fd: fd, item: item, offset: offset, maximumBytes: maximumBytes)
         default:
@@ -352,8 +388,8 @@ public enum BoneFileArchiveReader {
     }
 
     private static func inflateEntry(fd: Int32, item: ZIPItem, offset: Int,
-                                     maximumBytes: Int) throws -> BoneFileArchivePage {
-        let staging = try makeTemporaryFile()
+                                     maximumBytes: Int) throws -> Data {
+        let staging = try BoneFileResourceStore.makeTemporaryFile(prefix: "bone-archive-")
         defer { _ = close(staging.fd); try? FileManager.default.removeItem(at: staging.url) }
         try inflate(fd: fd, inputOffset: item.dataOffset, inputSize: item.entry.compressedByteCount,
                     outputFD: staging.fd, outputLimit: item.entry.uncompressedByteCount)
@@ -363,12 +399,12 @@ public enum BoneFileArchiveReader {
         }
         let requested = min(maximumBytes, item.entry.uncompressedByteCount - offset)
         let data = requested == 0 ? Data() : try readBytes(fd: staging.fd, offset: offset, count: requested)
-        return try BoneFileArchivePage(entry: item.entry, offset: offset, data: data)
+        return data
     }
 
     private static func readGZIP(fd: Int32, byteCount: Int, name: String, offset: Int,
                                  maximumBytes: Int) throws -> BoneFileArchivePage {
-        let staging = try makeTemporaryFile()
+        let staging = try BoneFileResourceStore.makeTemporaryFile(prefix: "bone-archive-")
         defer { _ = close(staging.fd); try? FileManager.default.removeItem(at: staging.url) }
         try inflateGZIP(fd: fd, inputSize: byteCount, outputFD: staging.fd)
         let size = try fileSize(staging.fd)
@@ -509,14 +545,6 @@ public enum BoneFileArchiveReader {
                 throw BoneFileResourceError.parseFailed
             }
         }
-    }
-
-    private static func makeTemporaryFile() throws -> (fd: Int32, url: URL) {
-        var path = Array(FileManager.default.temporaryDirectory.appendingPathComponent("bone-archive-XXXXXX").path.utf8CString)
-        let fd = mkstemp(&path)
-        guard fd >= 0 else { throw BoneFileResourceError.unavailable }
-        guard fcntl(fd, F_SETFD, FD_CLOEXEC) != -1 else { _ = close(fd); throw BoneFileResourceError.unavailable }
-        return (fd, URL(fileURLWithPath: String(cString: path)))
     }
 
     private static func writeAll(fd: Int32, data: Data, offset: Int) throws {

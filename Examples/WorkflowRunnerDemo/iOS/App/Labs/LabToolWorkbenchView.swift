@@ -22,6 +22,14 @@ struct LabToolWorkbenchView: View {
             if showsSpecialExperiments {
                 modelSection
                 taskSection
+                Section("离线专项") {
+                    NavigationLink(value: LabWorkspaceModel.Destination.resourceCompactionComparison) {
+                        Label("上下文整理对照", systemImage: "chart.bar.xaxis")
+                            .frame(minHeight: 44)
+                    }
+                    .accessibilityIdentifier("resourceCompactionComparisonLab")
+                }
+                .listRowBackground(LabStyle.surface)
             }
             toolSection
             if !workspace.requirements.isEmpty { requirementsSection }
@@ -184,7 +192,11 @@ struct LabToolWorkbenchView: View {
                             .accessibilityIdentifier("toolPreset_\(preset.id)")
                     }
                     Button("清空选择") { workspace.clearSelection() }.accessibilityIdentifier("toolPreset_clear")
-                } label: { Label("快速选择", systemImage: "checklist").frame(minHeight: 44) }
+                } label: {
+                    Label("快速选择", systemImage: "checklist")
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .contentShape(.rect)
+                }
                 .disabled(!workspace.canEdit).accessibilityIdentifier("toolPresetMenu")
                 ForEach(workspace.choices) { choice in LabToolChoiceRow(workspace: workspace, choice: choice) }
             } label: {
@@ -194,8 +206,9 @@ struct LabToolWorkbenchView: View {
                     Text(workspace.selectedPlan.summary).font(.subheadline).foregroundStyle(.secondary)
                 }
                 .frame(minHeight: 44)
+                // 只标记折叠标题，避免覆盖展开后的菜单和工具行标识。
+                .accessibilityIdentifier("labToolChoices")
             }
-            .accessibilityIdentifier("labToolChoices")
             if workspace.hasSelectionChanges {
                 Text("下次运行时使用当前选择。")
                     .font(.caption).foregroundStyle(.secondary).accessibilityIdentifier("labSelectionStatus")

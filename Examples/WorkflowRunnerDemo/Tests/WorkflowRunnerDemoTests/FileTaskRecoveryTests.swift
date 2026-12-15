@@ -130,6 +130,34 @@ struct FileTaskRecoveryTests {
         #expect(await store.entries() == [first, future])
     }
 
+    /// 模拟 MiniMax 截断并确认同轮恢复，验证分页结果和已有对话均被复用。
+    @Test func outputRecoveryResendsOnlyFinalInferenceWithExistingPages() async throws {
+        let store = DemoTextResourceStore()
+        let resource = try await store.add(name: "owned-22000.txt", text: DemoFileRecoveryFixture.text)
+        let transport = DemoFileRecoveryTransport()
+        let updates = FileRecoveryUpdates()
+        let session = try await DemoLiveChatSession.make(settings: DemoFileRecoveryFixture.settings,
+            apiKey: DemoFileRecoveryFixture.key, transport: transport,
+            observer: { await updates.receive($0) }, textResources: store,
+            confirmOutputRecovery: { previousLimit, retryLimit in
+                #expect(previousLimit == 1_024)
+                #expect(retryLimit == 4_096)
+                #expect(await transport.audit().requests == 4)
+                #expect(await updates.lastDraft == DemoFileRecoveryFixture.partial)
+                return true
+            })
+        _ = try await session.send(DemoFileRecoveryFixture.initialQuestion, resources: [resource])
+        let reply = try await session.send(DemoFileRecoveryFixture.question)
+        #expect(reply.text == DemoFileRecoveryFixture.answer && reply.steps == 4 && reply.toolCalls == 2)
+        #expect(await updates.lastDraft == DemoFileRecoveryFixture.answer)
+        #expect(await session.failureDiagnostic() == nil)
+        #expect(await session.statistics().successfulRoundCount == 2)
+        let audit = await transport.audit()
+        #expect(audit.requests == 5 && audit.nonStreamingCalls == 0)
+        #expect(audit.replyLimits == [1_024, 1_024, 1_024, 1_024, 4_096])
+        #expect(audit.pageReferences == [resource.preview.reference])
+    }
+
     @Test func maximumLengthFollowUpCanRetryWithItsPriorTurnFile() async throws {
         let store = DemoTextResourceStore()
         let resource = try await store.add(name: "owned-22000.txt", text: DemoFileRecoveryFixture.text)

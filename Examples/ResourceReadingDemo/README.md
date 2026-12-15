@@ -49,6 +49,17 @@ swift run --package-path Examples/ResourceReadingDemo ResourceReadingDemo --self
 
 `--self-test` 的通过表示六个场景符合预期，**其中只有两个场景交付成功**；不能把被拒绝或阻止的任务计作成功交付，更不能换算为真实模型成功率。
 
+## 主动整理对照
+
+```bash
+swift run --package-path Examples/ResourceReadingDemo ResourceReadingDemo --compare-compaction
+swift run --package-path Examples/ResourceReadingDemo ResourceReadingDemo --compare-compaction --values '3,4,-2' --json
+```
+
+两组读取同一份内置长文档，都启用自动上下文管理。主动组额外申请精简旧工具结果，再用保留的版本引用回读原文。报告独立核对数值、合计、引用原文和 UTF-8 起始偏移，并记录累计输入 Token 估算、推理与工具调用次数、实际读取次数和本机耗时。
+
+同一执行器也可在 Agent Lab 手机端体验。打开「实验室」里的「上下文整理对照」，点击「运行对照」。两端均使用离线脚本模型。 [手机端说明](../WorkflowRunnerDemo/iOS/README.md)
+
 ## 一键自动验收
 
 ```bash
