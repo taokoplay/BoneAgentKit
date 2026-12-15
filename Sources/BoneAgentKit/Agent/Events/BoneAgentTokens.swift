@@ -36,6 +36,16 @@ public struct BoneAgentContextTokens: Equatable, Sendable {
         guard let inputTokens, let trigger = compactionTriggerTokens else { return nil }
         return max(0, trigger - inputTokens)
     }
+
+    /// 返回加入预算提示后的实际请求计数，沿用同一次规划的其余信息。
+    func replacingReadyInputCount(_ count: Int) -> Self {
+        .init(modelID: modelID, step: step, stage: .ready, source: source,
+              inputTokens: count, inputTokensBeforeCompaction: inputTokensBeforeCompaction, imageCount: imageCount,
+              contextWindowTokens: contextWindowTokens, availableInputTokens: availableInputTokens,
+              reservedOutputTokens: reservedOutputTokens, protocolReserveTokens: protocolReserveTokens,
+              safetyMarginTokens: safetyMarginTokens, compactionTriggerTokens: compactionTriggerTokens,
+              compactionTargetTokens: compactionTargetTokens, revision: revision)
+    }
 }
 
 /// One Engine invocation attempt. Usage snapshots are cumulative within this request, never deltas.

@@ -13,6 +13,9 @@ public struct BoneContextManagementConfiguration: Sendable {
     /// the entire current Turn; a positive value preserves that many recent exchanges.
     public let minimumRecentToolExchangeCount: Int?
     public let minimumRecentTurnCount: Int
+    /// 允许模型主动精简旧结果的精确 Tool ID。空集合关闭整理工具和模型预算提示。
+    /// Host 仅应列入正文可按原参数回读的本地只读工具。
+    public let modelRequestedCompactionToolIDs: Set<String>
     public let toolResultPolicy: @Sendable (String) -> BoneContextToolResultPolicy
     public let maximumSummaryOutputTokens: Int
     public let maximumSummaryCallsPerRun: Int
@@ -34,7 +37,8 @@ public struct BoneContextManagementConfiguration: Sendable {
         minimumRecentToolExchangeCount: Int? = nil,
         failureSink: @escaping @Sendable (BoneContextFailureDiagnostic) async -> Void = { _ in },
         summaryAttemptSink: @escaping @Sendable (BoneContextSummaryAttempt) async -> Void = { _ in },
-        receiptSink: @escaping @Sendable (BoneContextCompactionReceipt) async -> Void = { _ in }
+        receiptSink: @escaping @Sendable (BoneContextCompactionReceipt) async -> Void = { _ in },
+        modelRequestedCompactionToolIDs: Set<String> = []
     ) throws {
         guard triggerFraction.isFinite, targetFraction.isFinite, targetFraction > 0,
               targetFraction < triggerFraction, triggerFraction <= 1,
@@ -55,6 +59,7 @@ public struct BoneContextManagementConfiguration: Sendable {
         self.failureSink = failureSink
         self.receiptSink = receiptSink
         self.summaryAttemptSink = summaryAttemptSink
+        self.modelRequestedCompactionToolIDs = modelRequestedCompactionToolIDs
     }
 
     public static let disabled = try! Self(budgetProvider: { _ in nil })

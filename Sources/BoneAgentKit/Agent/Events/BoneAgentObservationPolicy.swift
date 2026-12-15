@@ -37,6 +37,13 @@ struct BoneObservationRing<Element> {
     let limit: Int
     private var storage: [Element] = []
     private var next = 0
+
+    /// 只暴露容量参数，不依赖不同 Swift 工具链对私有存储属性合成的初始化器。
+    /// - Parameter limit: 最近明细保留上限；零表示不保存明细。
+    init(limit: Int) {
+        self.limit = limit
+    }
+
     var count: Int { storage.count }
     mutating func append(_ value: Element) {
         guard limit > 0 else { return }

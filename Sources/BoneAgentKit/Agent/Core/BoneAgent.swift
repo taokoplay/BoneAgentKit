@@ -4,7 +4,8 @@ import Foundation
 public actor BoneAgent {
     private let inferenceEngine: any BoneInferenceEngine
     private let toolRegistry: BoneAgentToolRegistry
-    private let toolContext: any BoneAgentToolContext
+    /// 单次与批量调用始终使用同一目录、授权策略和执行管线。
+    private let toolExecutor: BoneAgentToolExecutor
     private let configuration: BoneAgentConfiguration
     private let eventSink: BoneAgentEventSink
     private let progressSink: BoneAgentProgressSink
@@ -39,8 +40,13 @@ public actor BoneAgent {
         self.monotonicClock = monotonicClock
         self.modelSnapshotSink = modelSnapshotSink
         self.inferenceEngine = inferenceEngine
-        self.toolRegistry = toolRegistry
-        self.toolContext = toolContext
+        // SDK 自动装配的整理工具也必须使用与模型相同的准入目录。
+        let registry = configuration.contextManagement?.modelRequestedCompactionToolIDs.isEmpty == false
+            ? toolRegistry.addingContextMaintenanceTool() : toolRegistry
+        self.toolRegistry = registry
+        self.toolExecutor = .init(registry: registry, context: toolContext, impactPolicy: configuration.toolImpactPolicy,
+                                  contextProvider: configuration.toolExecutionContextProvider, pipeline: configuration.toolExecutionPipeline,
+                                  progressSink: progressSink, clock: monotonicClock)
         self.configuration = configuration
         self.eventSink = eventSink
         self.progressSink = progressSink
@@ -78,6 +84,7 @@ public actor BoneAgent {
         promptProfile: BonePromptProfile? = nil
     ) throws -> BoneAgentConversation {
         guard !isRunning else { throw BoneAgentError.runAlreadyInProgress }
+        try validateContextMaintenanceTools()
         let compiledSystemMessages = try Self.composePromptMessages(profile: promptProfile, messages: systemMessages)
         let state = BoneAgentConversationState(schemaVersion: 1, id: UUID(), bindingID: bindingID, modelID: modelID,
             tools: toolRegistry.definitions, generationOptions: generationOptions, outputConstraint: outputConstraint,
@@ -92,6 +99,7 @@ public actor BoneAgent {
     public func restoreConversation(privateState data: Data, modelID: String, bindingID: String,
                                     expectedID: UUID, expectedRevision: UInt64) throws -> BoneAgentConversation {
         guard !isRunning else { throw BoneAgentError.runAlreadyInProgress }
+        try validateContextMaintenanceTools()
         let state = try BoneAgentConversationState.decode(data)
         guard state.id == expectedID, state.revision == expectedRevision else { throw BoneAgentConversationError.invalidState }
         guard state.modelID == modelID, state.bindingID == bindingID else { throw BoneAgentConversationError.bindingMismatch }
@@ -444,6 +452,7 @@ public actor BoneAgent {
         status: BoneAgentStatusReporter
     ) async throws -> BoneAgentExecutionResult {
         guard initialRequest.responseFormat == .text else { throw BoneAgentError.inferenceFailed }
+        try validateContextMaintenanceTools()
         let preparedInitialRequest = BoneInferenceRequest(
             modelID: initialRequest.modelID,
             messages: initialRequest.messages,
@@ -503,6 +512,9 @@ public actor BoneAgent {
             try await streamEmitter?(.runStarted)
             let runDeadline = configuration.runBudget.map { runStartedAt + $0.maximumWallClockSeconds }
             let budgetMeter = configuration.runBudget.map { BoneRunBudgetMeter(budget: $0, startedAtUptime: runStartedAt) }
+            // 恢复仅在普通、无输出约束的会话内启用；Workflow 和独立 Run 沿用原有收口。
+            let outputRecovery = conversationSeed != nil && preparedInitialRequest.outputConstraint == nil
+                && BoneWorkflowExecutionScopeContext.current == nil ? configuration.outputTruncationRecovery : nil
             var messages = preparedInitialRequest.messages
             var providerContinuation = conversationSeed?.providerContinuation
             var contextSession = BoneContextSession(revision: conversationSeed?.contextRevision ?? 0,
@@ -519,14 +531,29 @@ public actor BoneAgent {
                     reasoningDisclosure: preparedInitialRequest.reasoningDisclosure
                 )
                 var contextManaged = false
+                // 保留本步实际使用的 Host 硬上限，避免恢复时重新查询可能已变化的策略。
+                var managedHostBudget: BoneContextWindowBudget?
                 if conversationSeed != nil { _ = try BoneContextTurn.split(messages) }
                 if let policy = configuration.contextManagement {
+                    // 只观察本次 Run 完整执行的结果，初始会话材料不能触发整理。
+                    let requestedTools: Set<String> = step > 1 && !policy.modelRequestedCompactionToolIDs.isEmpty
+                        && BoneContextMaintenance.wasRequested(in: messages.last)
+                        ? policy.modelRequestedCompactionToolIDs : []
                     let prepared: BoneContextSession.Prepared
                     do {
+                        let stepPolicy: BoneContextManagementConfiguration
+                        if outputRecovery != nil, step < configuration.maximumSteps, let budgetProvider = policy.budgetProvider {
+                            try Task.checkCancellation()
+                            try await budgetMeter?.checkWallClock(nowUptime: monotonicClock())
+                            managedHostBudget = budgetProvider(nextRequest)
+                            stepPolicy = try policy.bindingOutputRecoveryBudget(managedHostBudget)
+                        } else {
+                            stepPolicy = policy
+                        }
                         prepared = try await contextSession.prepare(request: nextRequest, engine: inferenceEngine,
-                            policy: policy, meter: budgetMeter, clock: monotonicClock,
+                            policy: stepPolicy, meter: budgetMeter, clock: monotonicClock,
                             activity: { await status.transition($0 == .compacting ? .compactingContext : .summarizingContext, step: step) },
-                            observer: status, step: step)
+                            observer: status, step: step, modelRequestedToolIDs: requestedTools)
                     } catch is CancellationError { throw CancellationError() }
                     catch let error as BoneRunBudgetError { throw error }
                     catch {
@@ -545,24 +572,35 @@ public actor BoneAgent {
                         ]))
                         await policy.receiptSink(receipt)
                     }
+                    if contextManaged, !policy.modelRequestedCompactionToolIDs.isEmpty {
+                        nextRequest = try await BoneContextMaintenance.addingBudgetFeedback(
+                            to: nextRequest, engine: inferenceEngine, meter: budgetMeter,
+                            costEstimator: configuration.inferenceCostEstimator, nowUptime: monotonicClock(), observer: status)
+                    }
                     try Task.checkCancellation()
                     try await budgetMeter?.checkWallClock(nowUptime: monotonicClock())
                 }
                 if !contextManaged {
                     await status.contextTokens(BoneContextTokenObservation.unmanaged(request: nextRequest, engine: inferenceEngine, step: step))
                 }
-                let response = try await infer(
-                    template: nextRequest,
-                    messages: nextRequest.messages,
-                    providerContinuation: nextRequest.providerContinuation,
-                    budgetMeter: budgetMeter,
-                    runDeadline: runDeadline,
-                    onResponseDelivered: { runSnapshot.record(response: $0) },
-                    omitsPrivateRequest: conversationSeed != nil,
-                    streamEmitter: streamEmitter,
-                    streamOptions: streamOptions,
-                    streamStep: step, status: status
-                )
+                let response: BoneInferenceResponse
+                do {
+                    response = try await infer(request: nextRequest, budgetMeter: budgetMeter, runDeadline: runDeadline,
+                        onResponseDelivered: { runSnapshot.record(response: $0) },
+                        omitsPrivateRequest: conversationSeed != nil, streamEmitter: streamEmitter,
+                        streamOptions: streamOptions, streamStep: step, status: status,
+                        defersOutputTruncation: outputRecovery != nil)
+                } catch is BoneAgentDeferredOutputTruncation {
+                    let recovered = try await recoverTruncatedOutput(request: nextRequest, recovery: outputRecovery,
+                        failedStep: step, contextManaged: contextManaged, managedHostBudget: managedHostBudget,
+                        budgetMeter: budgetMeter, runDeadline: runDeadline, status: status,
+                        onResponseDelivered: { runSnapshot.record(response: $0) })
+                    // 恢复结果直接提交到文本终态，因此重试产生的 Tool Call 永远无法进入调度路径。
+                    let conversation = try completedConversation(conversationSeed, history: messages,
+                        context: contextSession, response: recovered.response, continuation: recovered.continuation ?? providerContinuation)
+                    return try await succeedBoundary(completion: .modelFinished(.text(recovered.text)), steps: step + 1,
+                        budgetMeter: budgetMeter, snapshot: runSnapshot, conversation: conversation, checksRecoveryDeadline: true)
+                }
                 try await progressSink.receive(.inferenceResponsePrepared(
                     step: step,
                     kind: response.workflowCheckpointKind
@@ -579,7 +617,8 @@ public actor BoneAgent {
                 case .structured(let structured):
                     return try await succeedBoundary(completion: .modelFinished(.structured(structured.data)), steps: step, budgetMeter: budgetMeter, snapshot: runSnapshot, conversation: try completedConversation(conversationSeed, history: messages, context: contextSession, response: response, continuation: providerContinuation))
                 case .toolCall(let call):
-                    if contextManaged || conversationSeed != nil {
+                    if contextManaged || conversationSeed != nil
+                        || configuration.contextManagement?.modelRequestedCompactionToolIDs.isEmpty == false {
                         messages.append(.assistant(try .init(content: [.toolCall(call)])))
                     }
                     try await executeLegacySingle(call, messages: &messages, budgetMeter: budgetMeter,
@@ -651,6 +690,160 @@ public actor BoneAgent {
             }
             throw BoneAgentError.inferenceFailed
         }
+    }
+
+    /// 恢复一次已截断文本。只接受完整文本，且只向 Host 询问实际可用的上限。
+    private func recoverTruncatedOutput(
+        request: BoneInferenceRequest, recovery: BoneAgentOutputTruncationRecovery?, failedStep: Int,
+        contextManaged: Bool, managedHostBudget: BoneContextWindowBudget?, budgetMeter: BoneRunBudgetMeter?,
+        runDeadline: TimeInterval?, status: BoneAgentStatusReporter, onResponseDelivered: (BoneInferenceResponse) -> Void
+    ) async throws -> (response: BoneInferenceResponse, text: String, continuation: BoneInferenceProviderContinuation?) {
+        let retry: BoneAgentOutputRetry
+        do {
+            try Task.checkCancellation()
+            try checkBufferedOutputRecoveryDeadline()
+            try await budgetMeter?.checkWallClock(nowUptime: monotonicClock())
+            guard let recovery, failedStep < configuration.maximumSteps,
+                  let previousLimit = request.generationOptions.maximumOutputTokens,
+                  previousLimit > 0, previousLimit < recovery.maximumOutputTokens,
+                  let candidate = try await prepareOutputRetry(request: request, previousLimit: previousLimit,
+                      recovery: recovery, step: failedStep + 1, contextManaged: contextManaged,
+                      managedHostBudget: managedHostBudget, budgetMeter: budgetMeter, status: status) else {
+                throw BoneAgentDeferredOutputTruncation()
+            }
+            if let charge = candidate.budgetCharge {
+                try await budgetMeter?.checkInferenceTurn(inputBytes: charge.inputBytes,
+                    estimatedCostMicrounits: charge.estimatedCostMicrounits, nowUptime: monotonicClock())
+            }
+            try Task.checkCancellation()
+            try checkBufferedOutputRecoveryDeadline()
+            guard try await recovery.confirm(previousLimit, candidate.limit) else {
+                throw BoneAgentDeferredOutputTruncation()
+            }
+            try Task.checkCancellation()
+            try checkBufferedOutputRecoveryDeadline()
+            try await budgetMeter?.checkWallClock(nowUptime: monotonicClock())
+            retry = candidate
+        } catch {
+            if error is CancellationError || (error as? BoneInferenceTransportError) == .cancelled {
+                throw CancellationError()
+            }
+            try await failOutputRecovery(.outputTruncated, budgetFailure: error as? BoneRunBudgetError)
+        }
+
+        let response: BoneInferenceResponse
+        do {
+            response = try await infer(request: retry.request, budgetMeter: budgetMeter, runDeadline: runDeadline,
+                onResponseDelivered: onResponseDelivered, omitsPrivateRequest: true, streamStep: failedStep + 1,
+                status: status, defersOutputTruncation: true, budgetCharge: retry.budgetCharge, retryContext: retry.context)
+        } catch is BoneAgentDeferredOutputTruncation {
+            try await failOutputRecovery(.outputTruncated)
+        }
+
+        // 只验收这次完整交付的文本，连带工具、结构化数据或拒绝的响应均不进入会话。
+        let text: String
+        let continuation: BoneInferenceProviderContinuation?
+        switch response {
+        case let .finish(finish):
+            text = finish.text
+            continuation = nil
+        case let .assistantTurn(turn, reason, _, refusal, value):
+            if refusal != nil || reason == .safety || reason == .contentFilter || reason == .refusal {
+                try await failOutputRecovery(.safetyBlocked)
+            }
+            guard reason == .stop, turn.toolCalls.isEmpty, turn.structuredOutputs.isEmpty, let finalText = turn.text else {
+                try await failOutputRecovery(.invalidResponse)
+            }
+            text = finalText
+            continuation = value
+        case .structured, .toolCall:
+            try await failOutputRecovery(.invalidResponse)
+        }
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            try await failOutputRecovery(.invalidResponse)
+        }
+        try await progressSink.receive(.inferenceResponsePrepared(step: failedStep + 1, kind: response.workflowCheckpointKind))
+        return (response, text, continuation)
+    }
+
+    /// 基于原请求、精确的管理窗口及引擎硬上限计算恢复请求，期间不压缩历史或修改工具。
+    private func prepareOutputRetry(
+        request: BoneInferenceRequest, previousLimit: Int, recovery: BoneAgentOutputTruncationRecovery, step: Int,
+        contextManaged: Bool, managedHostBudget: BoneContextWindowBudget?, budgetMeter: BoneRunBudgetMeter?,
+        status: BoneAgentStatusReporter
+    ) async throws -> BoneAgentOutputRetry? {
+        let engineBudget = try (inferenceEngine as? any BoneInferenceContextBudgetProviding)?.contextBudget(for: request.modelID)
+        let originalProjection = contextManaged ? await status.currentTokens?.context : nil
+        let imageCount = request.imageInputs.count
+        let budget: BoneContextWindowBudget
+        let protocolReserve: Int
+        let safetyMargin: Int
+        if contextManaged {
+            guard let originalProjection, originalProjection.stage == .ready, originalProjection.step == step - 1,
+                  originalProjection.modelID == request.modelID, originalProjection.reservedOutputTokens == previousLimit,
+                  let window = originalProjection.contextWindowTokens, let input = originalProjection.availableInputTokens,
+                  let reserve = originalProjection.protocolReserveTokens, let margin = originalProjection.safetyMarginTokens else { return nil }
+            // 增大输出只能减小输入空间，原可用输入额度可作为独立输入上限继续使用。
+            let managed = try BoneContextWindowBudget(contextWindowTokens: window, maximumInputTokens: input,
+                maximumOutputTokens: managedHostBudget?.maximumOutputTokens.map { min($0, window) }, source: .host)
+            budget = try managed.constrained(by: engineBudget)
+            protocolReserve = reserve
+            safetyMargin = margin
+        } else {
+            guard let fallback = recovery.contextBudget ?? engineBudget else { return nil }
+            budget = try fallback.constrained(by: engineBudget)
+            protocolReserve = BoneContextWindowPlanner.defaultProtocolReserveTokens
+            let imageMargin = imageCount == 0 ? 0
+                : try (inferenceEngine as? any BoneInferenceImageTokenProviding)?.imageInputSafetyMarginTokens(for: request.modelID) ?? 0
+            safetyMargin = max(imageMargin, BoneContextWindowPlanner.minimumSafetyMarginTokens, budget.contextWindowTokens / 100)
+        }
+        let window = budget.contextWindowTokens
+        guard protocolReserve < window, safetyMargin < window - protocolReserve else { return nil }
+        let usable = window - protocolReserve - safetyMargin
+        let ceiling = min(recovery.maximumOutputTokens, budget.maximumOutputTokens ?? recovery.maximumOutputTokens)
+        guard ceiling > previousLimit, usable > previousLimit else { return nil }
+        let originalInput = try await BoneContextSession.count(request, engine: inferenceEngine)
+        try Task.checkCancellation()
+        try await budgetMeter?.checkWallClock(nowUptime: monotonicClock())
+        let inputCeiling = min(budget.maximumInputTokens ?? usable, usable)
+        guard originalInput <= inputCeiling else { return nil }
+        let limit = min(ceiling, usable - max(1, originalInput))
+        guard limit > previousLimit else { return nil }
+        let retry = BoneContextSession.replacing(request, messages: request.messages, output: limit)
+        let input = try await BoneContextSession.count(retry, engine: inferenceEngine)
+        try Task.checkCancellation()
+        let availableInput = min(inputCeiling, usable - limit)
+        guard input <= availableInput else { return nil }
+        let charge: BoneAgentInferenceBudgetCharge? = budgetMeter == nil ? nil
+            : try (retry.accountedInputBytes, inferenceCost(for: retry))
+        let managedPolicy = originalProjection == nil ? nil : configuration.contextManagement
+        let context = BoneAgentContextTokens(modelID: request.modelID, step: step, stage: .ready,
+            source: imageCount == 0 && inferenceEngine is any BoneInferenceContextTokenCounting ? .tokenizer : .estimate,
+            inputTokens: input, inputTokensBeforeCompaction: originalProjection?.inputTokensBeforeCompaction,
+            imageCount: imageCount, contextWindowTokens: window, availableInputTokens: availableInput,
+            reservedOutputTokens: limit, protocolReserveTokens: protocolReserve, safetyMarginTokens: safetyMargin,
+            compactionTriggerTokens: managedPolicy.map { BoneContextTokenObservation.fraction(availableInput, $0.triggerFraction) },
+            compactionTargetTokens: managedPolicy.map { BoneContextTokenObservation.fraction(availableInput, $0.targetFraction) },
+            revision: originalProjection?.revision ?? 0)
+        return .init(request: retry, limit: limit, budgetCharge: charge, context: context)
+    }
+
+    /// 非流式只使用 Run 截止。缓冲流另检查 Host 的绝对截止，确认等待也计入期限。
+    private func checkBufferedOutputRecoveryDeadline() throws {
+        if case let .bufferedStreaming(options) = configuration.inferenceMode,
+           let deadline = options.deadlineUptime, deadline <= ProcessInfo.processInfo.systemUptime {
+            throw BoneInferenceStreamDeadlineExceeded()
+        }
+    }
+
+    /// 恢复失败只报告一次终态分类，并保留 Run 预算的类型化结果。
+    private func failOutputRecovery(_ diagnostic: BoneAgentInferenceFailureDiagnostic,
+                                    budgetFailure: BoneRunBudgetError? = nil) async throws -> Never {
+        try Task.checkCancellation()
+        try await progressSink.receive(.inferenceFailed(diagnostic))
+        try Task.checkCancellation()
+        if let budgetFailure { throw budgetFailure }
+        throw BoneAgentError.inferenceFailed
     }
 
     private func inferUsingEvents(
@@ -743,9 +936,7 @@ public actor BoneAgent {
     }
 
     private func infer(
-        template: BoneInferenceRequest,
-        messages: [BoneInferenceMessage],
-        providerContinuation: BoneInferenceProviderContinuation?,
+        request: BoneInferenceRequest,
         budgetMeter: BoneRunBudgetMeter?,
         runDeadline: TimeInterval?,
         onResponseDelivered: (BoneInferenceResponse) -> Void,
@@ -753,38 +944,25 @@ public actor BoneAgent {
         streamEmitter: BoneInferenceEventStreams.Emit<BoneAgentStreamEvent>? = nil,
         streamOptions: BoneInferenceEventStreamOptions? = nil,
         streamStep: Int = 0,
-        status: BoneAgentStatusReporter
+        status: BoneAgentStatusReporter,
+        defersOutputTruncation: Bool = false,
+        budgetCharge: BoneAgentInferenceBudgetCharge? = nil,
+        retryContext: BoneAgentContextTokens? = nil
     ) async throws -> BoneInferenceResponse {
         do {
-            let request = BoneInferenceRequest(
-                modelID: template.modelID,
-                messages: messages,
-                availableTools: toolRegistry.definitions,
-                generationOptions: template.generationOptions,
-                responseFormat: .text,
-                outputConstraint: template.outputConstraint,
-                providerContinuation: providerContinuation,
-                reasoningDisclosure: template.reasoningDisclosure
-            )
+            // 恢复请求沿用确认前已经计量的完整请求与同一 Run 预算。
             await status.transition(.checkingBudget, step: streamStep)
+            if let retryContext { await status.contextTokens(retryContext) }
             try Task.checkCancellation()
-            let inputData = try JSONEncoder().encode(request)
-            let inputBytes = try request.accountedInputBytes
-            configuration.logging.write(.debug, "inference.request", context: BoneAgentLogContext(["modelID": request.modelID, "requestBytes": "\(inputBytes)", "request": (configuration.logging.includesSensitivePayloads && configuration.contextManagement == nil && !omitsPrivateRequest) ? String(decoding: inputData, as: UTF8.self) : "[omitted]"]))
-            let estimatedCostMicrounits: Int64
-            if budgetMeter != nil {
-                guard let estimator = configuration.inferenceCostEstimator else {
-                    throw BoneRunBudgetError.invalidBudget
-                }
-                estimatedCostMicrounits = try estimator(request)
-                guard estimatedCostMicrounits >= 0 else {
-                    throw BoneRunBudgetError.invalidBudget
-                }
-            } else {
-                estimatedCostMicrounits = 0
-            }
+            // 复用单次请求编码；恢复请求沿用预计费值，私有正文只在日志实际允许时生成。
+            let measurement = try BoneInferenceRequestMeasurement(request: request,
+                precomputedInputBytes: budgetCharge?.inputBytes, logging: configuration.logging,
+                permitsPrivatePayload: configuration.contextManagement == nil && !omitsPrivateRequest)
+            configuration.logging.write(.debug, "inference.request", context: BoneAgentLogContext(["modelID": request.modelID, "requestBytes": "\(measurement.inputBytes)", "request": measurement.privatePayload ?? "[omitted]"]))
+            let estimatedCostMicrounits = try budgetCharge?.estimatedCostMicrounits
+                ?? (budgetMeter == nil ? 0 : inferenceCost(for: request))
             try await budgetMeter?.reserveInferenceTurn(
-                inputBytes: inputBytes,
+                inputBytes: measurement.inputBytes,
                 estimatedCostMicrounits: estimatedCostMicrounits,
                 nowUptime: monotonicClock()
             )
@@ -834,6 +1012,10 @@ public actor BoneAgent {
                     || (error as? BoneInferenceTransportError) == .cancelled
                 await status.finishTokenRequest(inferenceID, state: cancelled ? .cancelled : .failed, usage: nil)
                 if cancelled { throw CancellationError() }
+                // 只有引擎终态的截断能进入恢复，预算估算或进度回调的错误沿用原有映射。
+                if defersOutputTruncation, (error as? BoneInferenceTransportError) == .outputTruncated {
+                    throw BoneAgentDeferredOutputTruncation()
+                }
                 throw error
             }
             // Engine 已交付该响应，Provider 调用已经发生；先记录事实，再做取消、预算与
@@ -845,6 +1027,10 @@ public actor BoneAgent {
             try Task.checkCancellation()
             try await budgetMeter?.checkWallClock(nowUptime: monotonicClock())
             try await budgetMeter?.commitInference(outputBytes: JSONEncoder().encode(response).count)
+            // 规范化的长度终态也已经产生费用，须在记录响应和扣除输出后才进入恢复。
+            if defersOutputTruncation, case .assistantTurn(_, .length, _, nil, _) = response {
+                throw BoneAgentDeferredOutputTruncation()
+            }
             return response
         } catch BoneInferenceTransportError.cancelled {
             throw CancellationError()
@@ -852,6 +1038,8 @@ public actor BoneAgent {
             throw CancellationError()
         } catch let error as BoneRunBudgetError {
             throw error
+        } catch let truncation as BoneAgentDeferredOutputTruncation {
+            throw truncation
         } catch {
             if let shapeError = error as? BoneInferenceProtocolShapeError {
                 try await progressSink.receive(.inferenceProtocolShapeFailed(shapeError.diagnostic))
@@ -863,6 +1051,14 @@ public actor BoneAgent {
             }
             throw BoneAgentError.inferenceFailed
         }
+    }
+
+    /// 预检与实际执行共用同一估算规则，只接受预算支持的非负费用。
+    private func inferenceCost(for request: BoneInferenceRequest) throws -> Int64 {
+        guard let estimator = configuration.inferenceCostEstimator else { throw BoneRunBudgetError.invalidBudget }
+        let cost = try estimator(request)
+        guard cost >= 0 else { throw BoneRunBudgetError.invalidBudget }
+        return cost
     }
 
     private static func inferenceFailureDiagnostic(
@@ -899,20 +1095,13 @@ public actor BoneAgent {
         streamEmitter: BoneInferenceEventStreams.Emit<BoneAgentStreamEvent>? = nil,
         status: BoneAgentStatusReporter
     ) async throws {
-        guard call.arguments.count <= BoneInferenceToolCall.maximumArgumentsByteCount else {
-            throw BoneAgentError.toolPayloadTooLarge
+        // 单次调用没有调度器，在入口直接把内部中断标记转换为公开错误。
+        let tool: BoneAnyAgentTool
+        do {
+            tool = try await toolExecutor.prepare(call, budgetMeter: budgetMeter)
+        } catch is BoneToolBatchAbortError {
+            throw BoneAgentError.toolExecutionFailed
         }
-        try Task.checkCancellation()
-        guard let tool = toolRegistry.tool(id: call.toolID) else {
-            throw BoneAgentError.toolNotFound
-        }
-        let definition = tool.definition
-        if let mismatch = try validate(call: call, definition: definition) {
-            try await progressSink.receive(.toolArgumentsRejected(toolID: call.toolID, mismatch: mismatch))
-            throw BoneAgentError.toolArgumentsInvalid
-        }
-        try await progressSink.receive(.toolExecutionPrepared(toolID: call.toolID))
-        try await budgetMeter?.reserveToolExecution(argumentsBytes: call.arguments.count, nowUptime: monotonicClock())
         await eventSink.receive(.toolCallStarted)
         configuration.logging.write(.info, "tool.started", context: BoneAgentLogContext(["toolID": call.toolID, "callID": call.id, "argumentBytes": "\(call.arguments.count)"]))
         let output: Data
@@ -920,12 +1109,12 @@ public actor BoneAgent {
             try Task.checkCancellation()
             try await budgetMeter?.checkWallClock(nowUptime: monotonicClock())
             try await streamEmitter?(.toolExecutionStarted(step: step, callID: call.id, toolID: call.toolID))
-            output = try await status.withTool(call, step: step) {
-                try await self.executeThroughPipeline(call, definition: definition, budgetMeter: budgetMeter,
-                                                      step: step, status: status)
+            output = try await status.withTool(call, step: step) { [toolExecutor] in
+                try await toolExecutor.execute(tool, call: call, budgetMeter: budgetMeter, step: step, status: status)
             }
         } catch {
             await budgetMeter?.releaseConcurrentTool()
+            if error is BoneToolBatchAbortError { throw BoneAgentError.toolExecutionFailed }
             throw error
         }
         await budgetMeter?.releaseConcurrentTool()
@@ -971,103 +1160,47 @@ public actor BoneAgent {
     ) async throws {
         messages.append(.assistant(turn))
         let results: [BoneInferenceToolResult]
-        let impactPolicy = configuration.toolImpactPolicy
         do {
             results = try await toolScheduler.execute(
                 calls: turn.toolCalls,
                 definitions: toolRegistry.definitions
-            ) { [toolRegistry, toolContext, eventSink, progressSink, configuration, monotonicClock] call in
-                return try await status.withTool(call, step: step) {
-                guard call.arguments.count <= BoneInferenceToolCall.maximumArgumentsByteCount else {
-                    throw BoneAgentError.toolPayloadTooLarge
-                }
-                try Task.checkCancellation()
-                guard let tool = toolRegistry.tool(id: call.toolID) else {
-                    throw BoneAgentError.toolNotFound
-                }
-                let definition = tool.definition
-                if let mismatch = try Self.validate(
-                    call: call,
-                    definition: definition,
-                    impactPolicy: impactPolicy
-                ) {
-                    try await progressSink.receive(.toolArgumentsRejected(toolID: call.toolID, mismatch: mismatch))
-                    throw BoneAgentError.toolArgumentsInvalid
-                }
-                try await progressSink.receive(.toolExecutionPrepared(toolID: call.toolID))
-                try await budgetMeter?.reserveToolExecution(argumentsBytes: call.arguments.count, nowUptime: monotonicClock())
-                do {
-                    try await streamEmitter?(.toolExecutionStarted(step: step, callID: call.id, toolID: call.toolID))
-                } catch is CancellationError {
-                    await budgetMeter?.releaseConcurrentTool()
-                    throw CancellationError()
-                } catch {
-                    await budgetMeter?.releaseConcurrentTool()
-                    throw BoneToolBatchAbortError.controlPlaneFailure
-                }
-                await eventSink.receive(.toolCallStarted)
-                let output: Data
-                do {
-                    try Task.checkCancellation()
-                    try await budgetMeter?.checkWallClock(nowUptime: monotonicClock())
-                    let executionContext = try await configuration.toolExecutionContextProvider?(call, definition)
-                    try Task.checkCancellation()
-                    try await budgetMeter?.checkWallClock(nowUptime: monotonicClock())
-                    output = try await configuration.toolExecutionPipeline.execute(
-                        arguments: call.arguments,
-                        definition: definition,
-                        context: executionContext
-                    ) {
-                        return try await status.measureTool(call, step: step) {
-                            try Task.checkCancellation()
-                            try await budgetMeter?.checkWallClock(nowUptime: monotonicClock())
-                            return try await toolRegistry.execute(id: call.toolID, input: call.arguments, context: toolContext)
+            ) { [toolExecutor, eventSink, monotonicClock] call in
+                try await status.withTool(call, step: step) {
+                    let tool = try await toolExecutor.prepare(call, budgetMeter: budgetMeter)
+                    let output: Data
+                    do {
+                        do {
+                            try await streamEmitter?(.toolExecutionStarted(step: step, callID: call.id, toolID: call.toolID))
+                        } catch is CancellationError {
+                            throw CancellationError()
+                        } catch {
+                            throw BoneToolBatchAbortError.controlPlaneFailure
                         }
+                        await eventSink.receive(.toolCallStarted)
+                        try Task.checkCancellation()
+                        try await budgetMeter?.checkWallClock(nowUptime: monotonicClock())
+                        output = try await toolExecutor.execute(tool, call: call, budgetMeter: budgetMeter, step: step, status: status)
+                    } catch {
+                        await budgetMeter?.releaseConcurrentTool()
+                        throw error
                     }
-                } catch is CancellationError {
                     await budgetMeter?.releaseConcurrentTool()
-                    throw CancellationError()
-                } catch let error as BoneRunBudgetError {
-                    await budgetMeter?.releaseConcurrentTool()
-                    throw error
-                } catch let error as BoneWorkflowToolExecutionError {
-                    await budgetMeter?.releaseConcurrentTool()
-                    switch error {
-                    case .cancelledBeforeExecution: throw CancellationError()
-                    case .toolExecutionFailed: throw BoneAgentError.toolExecutionFailed
-                    case .outcomeUnknown: throw BoneAgentError.toolOutcomeUnknown
-                    case .recoveryRequired: throw BoneAgentError.toolRecoveryRequired
-                    case .invalidContext, .identityMismatch, .pipelineUnavailable, .authorizationRejected, .effectStoreRejected:
-                        throw BoneToolBatchAbortError.controlPlaneFailure
+                    try Task.checkCancellation()
+                    try await budgetMeter?.checkWallClock(nowUptime: monotonicClock())
+                    guard output.count <= BoneInferenceToolResult.maximumResultByteCount else {
+                        throw BoneAgentError.toolPayloadTooLarge
                     }
-                } catch let error as BoneAgentToolError {
-                    await budgetMeter?.releaseConcurrentTool()
-                    switch error.safeReason {
-                    case .toolNotFound: throw BoneAgentError.toolNotFound
-                    case .invalidArguments: throw BoneAgentError.toolExecutionFailed
-            case .invalidContext: throw BoneToolBatchAbortError.controlPlaneFailure
+                    try await budgetMeter?.commitTool(resultBytes: output.count)
+                    do {
+                        try await streamEmitter?(.toolResultReady(step: step, callID: call.id, toolID: call.toolID, isError: false))
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        throw BoneAgentError.toolRecoveryRequired
                     }
-                } catch {
-                    await budgetMeter?.releaseConcurrentTool()
-                    throw BoneAgentError.toolExecutionFailed
-                }
-                await budgetMeter?.releaseConcurrentTool()
-                try Task.checkCancellation()
-                try await budgetMeter?.checkWallClock(nowUptime: monotonicClock())
-                guard output.count <= BoneInferenceToolResult.maximumResultByteCount else {
-                    throw BoneAgentError.toolPayloadTooLarge
-                }
-                try await budgetMeter?.commitTool(resultBytes: output.count)
-                do {
-                    try await streamEmitter?(.toolResultReady(step: step, callID: call.id, toolID: call.toolID, isError: false))
-                } catch is CancellationError {
-                    throw CancellationError()
-                } catch {
-                    throw BoneAgentError.toolRecoveryRequired
-                }
-                await eventSink.receive(.toolCallFinished)
-                do { return try tool.resultContent(output) }
-                catch { throw BoneAgentError.toolRecoveryRequired }
+                    await eventSink.receive(.toolCallFinished)
+                    do { return try tool.resultContent(output) }
+                    catch { throw BoneAgentError.toolRecoveryRequired }
                 }
             }
         } catch is CancellationError {
@@ -1119,92 +1252,16 @@ public actor BoneAgent {
         }
     }
 
-    private func validate(
-        call: BoneInferenceToolCall,
-        definition: BoneAgentToolDefinition
-    ) throws -> BoneToolSchemaMismatch? {
-        do {
-            return try Self.validate(
-                call: call,
-                definition: definition,
-                impactPolicy: configuration.toolImpactPolicy
-            )
-        } catch is BoneToolBatchAbortError {
-            throw BoneAgentError.toolExecutionFailed
-        }
-    }
-
-    private static func validate(
-        call: BoneInferenceToolCall,
-        definition: BoneAgentToolDefinition,
-        impactPolicy: BoneToolImpactPolicy?
-    ) throws -> BoneToolSchemaMismatch? {
-        do {
-            let impact = try definition.requiredImpact()
-            if let impactPolicy {
-                try impactPolicy.authorize(impact)
-            } else if impact.requiresHostAuthorization {
-                throw BoneToolPolicyError.impactExceedsHostPolicy
-            }
-            guard let schema = definition.inputSchema else {
-                throw BoneToolSchemaError.missingInputSchema
-            }
-            try BoneToolSchemaValidator.validateDefinition(schema)
-            return BoneToolSchemaValidator.firstMismatch(arguments: call.arguments, against: schema)
-        } catch is BoneToolPolicyError {
-            throw BoneToolBatchAbortError.controlPlaneFailure
-        } catch is BoneToolSchemaError {
-            throw BoneToolBatchAbortError.controlPlaneFailure
-        } catch {
-            throw BoneToolBatchAbortError.controlPlaneFailure
-        }
-    }
-
-    private func executeThroughPipeline(
-        _ call: BoneInferenceToolCall,
-        definition: BoneAgentToolDefinition,
-        budgetMeter: BoneRunBudgetMeter?, step: Int, status: BoneAgentStatusReporter
-    ) async throws -> Data {
-        do {
-            let executionContext = try await configuration.toolExecutionContextProvider?(call, definition)
-            try Task.checkCancellation()
-            try await budgetMeter?.checkWallClock(nowUptime: monotonicClock())
-            return try await configuration.toolExecutionPipeline.execute(
-                arguments: call.arguments,
-                definition: definition,
-                context: executionContext
-            ) { [toolRegistry, toolContext, monotonicClock] in
-                return try await status.measureTool(call, step: step) {
-                    try Task.checkCancellation()
-                    try await budgetMeter?.checkWallClock(nowUptime: monotonicClock())
-                    return try await toolRegistry.execute(id: call.toolID, input: call.arguments, context: toolContext)
-                }
-            }
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch let error as BoneRunBudgetError {
-            throw error
-        } catch let error as BoneWorkflowToolExecutionError {
-            switch error {
-            case .cancelledBeforeExecution:
-                throw CancellationError()
-            case .outcomeUnknown:
-                throw BoneAgentError.toolOutcomeUnknown
-            case .recoveryRequired:
-                throw BoneAgentError.toolRecoveryRequired
-            default:
-                throw BoneAgentError.toolExecutionFailed
-            }
-        } catch let error as BoneAgentToolError {
-            switch error.safeReason {
-            case .toolNotFound:
-                throw BoneAgentError.toolNotFound
-            case .invalidArguments, .invalidContext:
-                throw BoneAgentError.toolExecutionFailed
-            }
-        } catch {
-            throw BoneAgentError.toolExecutionFailed
-        }
+    /// 校验 SDK 工具身份与 Host 允许精简的工具。配置错误在首次推理前返回。
+    private func validateContextMaintenanceTools() throws {
+        guard let toolIDs = configuration.contextManagement?.modelRequestedCompactionToolIDs,
+              !toolIDs.isEmpty else { return }
+        guard toolRegistry.tool(id: BoneContextMaintenance.definition.id)?.isContextMaintenanceTool == true,
+              toolIDs.allSatisfy({ id in
+                  guard let tool = toolRegistry.tool(id: id), !tool.isContextMaintenanceTool,
+                        let impact = tool.definition.impact else { return false }
+                  return impact.isLocalReadOnly && impact.dataAccess < .credential
+              }) else { throw BoneAgentError.contextManagementFailed }
     }
 
     private func releaseStreamingRun() {
@@ -1252,9 +1309,11 @@ public actor BoneAgent {
         steps: Int,
         budgetMeter: BoneRunBudgetMeter?,
         snapshot: BoneAgentRunSnapshotBuilder,
-        conversation: BoneAgentConversationState? = nil
+        conversation: BoneAgentConversationState? = nil,
+        checksRecoveryDeadline: Bool = false
     ) async throws -> BoneAgentExecutionResult {
         try await budgetMeter?.checkWallClock(nowUptime: monotonicClock())
+        if checksRecoveryDeadline { try checkBufferedOutputRecoveryDeadline() }
         try Task.checkCancellation()
         await eventSink.receive(.runFinished(.succeeded))
         await deliverSnapshot(snapshot, terminalState: .succeeded)
@@ -1273,6 +1332,20 @@ public actor BoneAgent {
             )
         )
     }
+}
+
+/// 仅在当前 Run 内传播的截断信号，等待恢复有明确结论后才报告进度诊断。
+private struct BoneAgentDeferredOutputTruncation: Error {}
+
+/// 同一份恢复请求用于确认前预检和实际计费的字节数及费用估计。
+private typealias BoneAgentInferenceBudgetCharge = (inputBytes: Int, estimatedCostMicrounits: Int64)
+
+/// 已校验的原样恢复请求，以及实际承诺的上限、额度与观测数据。
+private struct BoneAgentOutputRetry {
+    let request: BoneInferenceRequest
+    let limit: Int
+    let budgetCharge: BoneAgentInferenceBudgetCharge?
+    let context: BoneAgentContextTokens
 }
 
 /// Run 期间的模型事实累加器；只保存白名单事实，不保存 Prompt、响应正文或 Tool 内容。

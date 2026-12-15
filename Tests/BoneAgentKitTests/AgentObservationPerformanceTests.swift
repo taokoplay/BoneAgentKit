@@ -6,6 +6,19 @@ import XCTest
 @testable import BoneAgentKit
 
 final class AgentObservationPerformanceTests: XCTestCase {
+    /// 从实现文件外构造环形缓存，覆盖禁用明细及覆盖最旧明细的场景。
+    func testObservationRingCanBeInitializedWithOnlyItsLimit() {
+        // 容量为零时不保留内容；容量为二时按时间顺序返回末两条。
+        var disabled = BoneObservationRing<Int>(limit: 0)
+        var recent = BoneObservationRing<Int>(limit: 2)
+        for value in 1...3 {
+            disabled.append(value)
+            recent.append(value)
+        }
+        XCTAssertTrue(disabled.values.isEmpty)
+        XCTAssertEqual(recent.values, [2, 3])
+    }
+
     /// Same workload before/after optimization. Timings are diagnostic, never flaky pass/fail thresholds.
     func testLongRunSnapshotWorkload() throws {
         var ledger = BoneAgentTokenLedger()

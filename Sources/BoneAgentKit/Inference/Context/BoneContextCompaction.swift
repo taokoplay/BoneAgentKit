@@ -25,6 +25,8 @@ public struct BoneContextCompactionReceipt: Codable, Equatable, Sendable {
     public let clampedToolResultCount: Int
     public let usedModelSummary: Bool
     public let fallbackUsed: Bool
+    /// 只有实际提交由模型申请的裁剪时为 true。旧回执缺省为 false。
+    public let modelRequested: Bool
 
     public init(
         strategy: BoneContextCompactionStrategy,
@@ -36,7 +38,8 @@ public struct BoneContextCompactionReceipt: Codable, Equatable, Sendable {
         clampedToolResultCount: Int,
         usedModelSummary: Bool = false,
         fallbackUsed: Bool = false,
-        removedToolExchangeCount: Int = 0
+        removedToolExchangeCount: Int = 0,
+        modelRequested: Bool = false
     ) {
         self.strategy = strategy
         self.sourceRevision = sourceRevision
@@ -48,6 +51,7 @@ public struct BoneContextCompactionReceipt: Codable, Equatable, Sendable {
         self.clampedToolResultCount = clampedToolResultCount
         self.usedModelSummary = usedModelSummary
         self.fallbackUsed = fallbackUsed
+        self.modelRequested = modelRequested
     }
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -60,7 +64,8 @@ public struct BoneContextCompactionReceipt: Codable, Equatable, Sendable {
             clampedToolResultCount: try c.decode(Int.self, forKey: .clampedToolResultCount),
             usedModelSummary: try c.decode(Bool.self, forKey: .usedModelSummary),
             fallbackUsed: try c.decode(Bool.self, forKey: .fallbackUsed),
-            removedToolExchangeCount: try c.decodeIfPresent(Int.self, forKey: .removedToolExchangeCount) ?? 0)
+            removedToolExchangeCount: try c.decodeIfPresent(Int.self, forKey: .removedToolExchangeCount) ?? 0,
+            modelRequested: try c.decodeIfPresent(Bool.self, forKey: .modelRequested) ?? false)
     }
 
 }

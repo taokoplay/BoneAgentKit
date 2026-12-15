@@ -19,7 +19,8 @@ struct BoneContextSession {
         policy: BoneContextManagementConfiguration, meter: BoneRunBudgetMeter?,
         clock: @Sendable () -> TimeInterval,
         activity: @Sendable (Activity) async -> Void = { _ in },
-        observer: BoneAgentStatusReporter? = nil, step: Int = 0
+        observer: BoneAgentStatusReporter? = nil, step: Int = 0,
+        modelRequestedToolIDs: Set<String> = []
     ) async throws -> Prepared {
         try Task.checkCancellation()
         try await meter?.checkWallClock(nowUptime: clock())
@@ -77,6 +78,40 @@ struct BoneContextSession {
         await observe(original, initialCount, initialCount, .beforeCompaction, revision)
         try Task.checkCancellation()
         try await meter?.checkWallClock(nowUptime: clock())
+        // 候选仍超限时交给自动整理继续处理，避免两种手段单独都不够时丢弃有效缩减。
+        var compactionInput = request.messages
+        var modelClampedResults = 0
+        // 主动整理只精简旧工具正文，复用 Provider 续接和整份请求的预算校验。
+        if !modelRequestedToolIDs.isEmpty {
+            let shortened = try BoneContextMaintenance.shorten(request.messages, toolIDs: modelRequestedToolIDs,
+                                                              keepRecent: policy.minimumRecentToolExchangeCount ?? 1)
+            // 不支持当前投影时沿用原请求与自动整理，不丢弃旧续接。
+            if shortened.count > 0,
+               let proposal = try? rebound(baseRequest, history: shortened.messages, summary: summary,
+                                           engine: engine, output: capacity.maximumOutputTokens) {
+                await activity(.compacting)
+                try Task.checkCancellation()
+                try await meter?.checkWallClock(nowUptime: clock())
+                let count = try await Self.count(proposal, engine: engine)
+                await observe(proposal, count, initialCount, .compactionCandidate, revision)
+                try Task.checkCancellation()
+                try await meter?.checkWallClock(nowUptime: clock())
+                if count < initialCount, count <= capacity.availableInputTokens {
+                    guard revision < UInt64.max else { throw BoneContextCompactionError.revisionOverflow }
+                    let receipt = BoneContextCompactionReceipt(
+                        strategy: .toolResultClamp, sourceRevision: revision, resultingRevision: revision + 1,
+                        removedTurnCount: 0, removedMessageCount: 0, estimatedRequestTokenReduction: initialCount - count,
+                        clampedToolResultCount: shortened.count, modelRequested: true
+                    )
+                    revision += 1
+                    await observe(proposal, count, initialCount, .ready, revision)
+                    return .init(request: proposal, history: shortened.messages, receipt: receipt)
+                } else if count < initialCount {
+                    compactionInput = shortened.messages
+                    modelClampedResults = shortened.count
+                }
+            }
+        }
         let threshold = Self.fraction(capacity.availableInputTokens, policy.triggerFraction)
         guard initialCount >= threshold else {
             await observe(original, initialCount, initialCount, .ready, revision)
@@ -86,7 +121,7 @@ struct BoneContextSession {
         try Task.checkCancellation()
         try await meter?.checkWallClock(nowUptime: clock())
         let groups = try BoneContextTurn.split(request.messages)
-        let clamped = try BoneContextCompactor.clampToolResults(in: request.messages, policy: policy.toolResultPolicy)
+        let clamped = try BoneContextCompactor.clampToolResults(in: compactionInput, policy: policy.toolResultPolicy)
         let segments = try BoneContextTurn.split(clamped.messages)
         let protectedCount = min(policy.minimumRecentTurnCount, segments.turns.count)
         let maximumDrop = segments.turns.count - protectedCount
@@ -175,8 +210,10 @@ struct BoneContextSession {
             strategy: usedSummary ? .summary : (removedExchanges > 0 ? .tiered : (dropped > 0 ? .slidingWindow : .toolResultClamp)),
             sourceRevision: revision, resultingRevision: revision + 1,
             removedTurnCount: dropped, removedMessageCount: groups.turns.prefix(dropped).reduce(0) { $0 + $1.messages.count } + removedExchanges * 2,
-            estimatedRequestTokenReduction: initialCount - count, clampedToolResultCount: clamped.clampedToolResultCount,
-            usedModelSummary: usedSummary, fallbackUsed: fallback, removedToolExchangeCount: removedExchanges
+            estimatedRequestTokenReduction: initialCount - count,
+            clampedToolResultCount: clamped.clampedToolResultCount + modelClampedResults,
+            usedModelSummary: usedSummary, fallbackUsed: fallback, removedToolExchangeCount: removedExchanges,
+            modelRequested: modelClampedResults > 0
         )
         revision += 1; summary = nextSummary
         await observe(candidate, count, initialCount, .ready, revision)

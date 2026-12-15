@@ -115,7 +115,12 @@ extension BoneInferenceRequest {
     /// Run 字节预算除私有引用 JSON 外还预留图片 Base64 的每次出现；不是视觉 Token 或精确 wire 长度。
     var accountedInputBytes: Int {
         get throws {
-            try imageInputs.reduce(JSONEncoder().encode(self).count) { try BoneTokenEstimator.checkedAdd($0, $1.base64ByteCount) }
+            try accountedInputBytes(encodedByteCount: JSONEncoder().encode(self).count)
         }
+    }
+
+    /// 复用完整请求已编码的 JSON 字节数，返回包含每次图片 Base64 预留的预算字节；溢出仍抛错。
+    func accountedInputBytes(encodedByteCount: Int) throws -> Int {
+        try imageInputs.reduce(encodedByteCount) { try BoneTokenEstimator.checkedAdd($0, $1.base64ByteCount) }
     }
 }

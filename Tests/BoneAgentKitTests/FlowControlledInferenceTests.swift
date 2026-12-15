@@ -514,8 +514,10 @@ private final class FlowTestTransportProbe: @unchecked Sendable {
         lock.withLock { self.observer = observer }
     }
     func attempt() {
-        let (stream, observer) = lock.withLock { (raw, observer) }
-        if let stream { observer?(stream.bufferSnapshot) }
+        // 同一次加锁取得流和观察回调，显式区分成员与快照，避免旧编译器推断同名变量失败。
+        let (stream, callback): (FlowTestRawStream?, (@Sendable (BoneEventBufferSnapshot) -> Void)?) =
+            lock.withLock { (self.raw, self.observer) }
+        if let stream { callback?(stream.bufferSnapshot) }
     }
     func stop() {
         cancellation.cancel()

@@ -5,10 +5,13 @@ public struct BoneAnyAgentTool: Sendable {
     public let definition: BoneAgentToolDefinition
     private let executeClosure: @Sendable (Data, any BoneAgentToolContext) async throws -> Data
     private let returnsContentEnvelope: Bool
+    /// 标识 SDK 自己装配的整理请求工具，避免把 Host 的同名工具当成控制信号。
+    let isContextMaintenanceTool: Bool
 
     public init<Tool: BoneAgentTool>(_ tool: Tool) {
         definition = Tool.definition
         returnsContentEnvelope = false
+        isContextMaintenanceTool = false
         executeClosure = { data, context in
             let input: Tool.Input
             do {
@@ -30,6 +33,7 @@ public struct BoneAnyAgentTool: Sendable {
     public init<Tool: BoneAgentContentTool>(_ tool: Tool) {
         definition = Tool.definition
         returnsContentEnvelope = true
+        isContextMaintenanceTool = false
         executeClosure = { data, context in
             let input: Tool.Input
             do { input = try JSONDecoder().decode(Tool.Input.self, from: data) }
@@ -43,6 +47,14 @@ public struct BoneAnyAgentTool: Sendable {
             }
             return try JSONEncoder().encode(content)
         }
+    }
+
+    /// 构造 SDK 整理工具。Agent 校验显式操作参数，工具返回受理回执。
+    init(contextMaintenanceDefinition: BoneAgentToolDefinition) {
+        definition = contextMaintenanceDefinition
+        returnsContentEnvelope = false
+        isContextMaintenanceTool = true
+        executeClosure = { _, _ in Data(#"{"accepted":true}"#.utf8) }
     }
 
     func resultContent(_ output: Data) throws -> BoneToolResultContent {

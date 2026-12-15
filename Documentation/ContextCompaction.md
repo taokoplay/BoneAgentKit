@@ -94,6 +94,26 @@ let context = try BoneContextManagementConfiguration(
 
 Gemini 压缩后通过 Provider adapter 重绑定保留的、唯一且未修改的 Assistant Turn 签名；删除历史 Turn 时删除对应签名。未知 continuation 格式/未实现重绑定的 Engine 不会静默清空 continuation 继续。
 
+### 模型主动整理旧结果
+
+使用 `modelRequestedCompactionToolIDs` 为一个 Agent 启用。Host 需要配置已知的上下文窗口，并登记选中的本地只读工具。通过原调用参数可以重新读取正文的工具适合加入此集合。
+
+```swift
+let context = try BoneContextManagementConfiguration(
+    modelRequestedCompactionToolIDs: ["resource.readText"]
+)
+```
+
+此例使用 Engine 提供的模型窗口，也可以由 Host 注入 `budgetProvider`。窗口未知或 `budgetProvider` 跳过本轮时，SDK 跳过该次整理。登记的工具继续接受 Host 的影响策略、版本校验和授权。SDK 工具的稳定 ID 为 `context.requestCompaction`，wire name 为 `context_request_compaction`，参数为 `{"action":"shorten"}`。
+
+模型可以在一个阶段完成后申请整理。完整工具批次返回后，下一次推理前尝试缩短当前用户轮内的旧结果。默认保护最近一个业务工具交换，设置 `minimumRecentToolExchangeCount` 可增加保护数量，同时启用已有的阈值裁剪行为。
+
+- 保留当前用户请求、前置 system、原工具调用和执行顺序。对 JSON 根对象，只移除 `text` 字段并加上 `contextCompacted` 标记。其余字段包含版本引用、页码和游标。纯文本结果用标记替换。Host 应将唯一的引用和必要定位信息放在正文之外。多模态、错误结果和未选中的工具完整保留。
+- 工具返回 `accepted` 表示已受理。SDK 校验续接、Token 缩减量和窗口后提交候选，`receiptSink` 交付 `modelRequested` 标记和整理计数。主动精简可与同一步的阈值裁剪合用，整理工具消费正常的调用额度。
+- 接近上下文或 Run 上限时，工具描述可附带输入计数、Provider 已报告的 Token、剩余调用额度、估算费用和耗时。提示计入本轮 Token、输入字节和费用预算，超出任一额度时发送原请求。私有会话保存静态工具目录，恢复时应使用创建会话时的工具配置。
+
+预算估算与实际计费由 Provider 和 Host 决定。应使用同一模型及任务比较引用准确率、累计输入 Token、缓存命中、费用和耗时。
+
 ## 可选语义摘要
 
 摘要不会自行选择在线模型。Host 必须显式绑定 Engine、模型 ID 和独立容量；可绑定本地模型、同一 Engine 或另一在线模型。跨站点或本地转云意味着新的数据外传，Host 应先完成授权。

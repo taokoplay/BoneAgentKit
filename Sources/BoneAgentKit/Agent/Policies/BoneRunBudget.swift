@@ -94,6 +94,15 @@ public actor BoneRunBudgetMeter {
         estimatedCostMicrounits newCost: Int64,
         nowUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
     ) throws {
+        let projected = try projectedInference(inputBytes: newInputBytes, cost: newCost, nowUptime: nowUptime)
+        inferenceCalls += 1
+        inputBytes = projected.inputBytes
+        estimatedCostMicrounits = projected.cost
+    }
+
+    /// 使用实际请求的字节、费用和时钟检查额度，返回成功预留后应写入的累计值。
+    private func projectedInference(inputBytes newInputBytes: Int, cost newCost: Int64,
+                                    nowUptime: TimeInterval) throws -> (inputBytes: Int, cost: Int64) {
         try checkWallClock(nowUptime: nowUptime)
         guard newInputBytes >= 0, newCost >= 0 else { throw BoneRunBudgetError.invalidBudget }
         guard inferenceCalls < budget.maximumInferenceCalls else {
@@ -105,9 +114,7 @@ public actor BoneRunBudgetMeter {
         guard let nextCost = adding(estimatedCostMicrounits, newCost), nextCost <= budget.maximumEstimatedCostMicrounits else {
             throw BoneRunBudgetError.estimatedCostLimitReached(limit: budget.maximumEstimatedCostMicrounits)
         }
-        inferenceCalls += 1
-        inputBytes = nextInput
-        estimatedCostMicrounits = nextCost
+        return (nextInput, nextCost)
     }
 
     /// Agent 在调用引擎前原子预留轮次及推理额度；拒绝时所有计数保持不变。
@@ -117,12 +124,26 @@ public actor BoneRunBudgetMeter {
         estimatedCostMicrounits: Int64,
         nowUptime: TimeInterval
     ) throws {
-        guard turns < budget.maximumTurns else {
-            throw BoneRunBudgetError.turnLimitReached(limit: budget.maximumTurns)
-        }
+        try checkTurnCapacity()
         try reserveInference(inputBytes: inputBytes, estimatedCostMicrounits: estimatedCostMicrounits,
             nowUptime: nowUptime)
         turns += 1
+    }
+
+    /// 批准恢复前以同一计量器检查追加的轮次、请求及输出额度，不预先扣除任何资源。
+    func checkInferenceTurn(inputBytes: Int, estimatedCostMicrounits: Int64, nowUptime: TimeInterval) throws {
+        try checkTurnCapacity()
+        _ = try projectedInference(inputBytes: inputBytes, cost: estimatedCostMicrounits, nowUptime: nowUptime)
+        guard outputBytes < budget.maximumOutputBytes else {
+            throw BoneRunBudgetError.outputByteLimitReached(limit: budget.maximumOutputBytes)
+        }
+    }
+
+    /// 当前轮次耗尽时保留稳定的类型化边界错误。
+    private func checkTurnCapacity() throws {
+        guard turns < budget.maximumTurns else {
+            throw BoneRunBudgetError.turnLimitReached(limit: budget.maximumTurns)
+        }
     }
 
     public func commitInference(outputBytes newOutputBytes: Int) throws {
@@ -192,6 +213,28 @@ public actor BoneRunBudgetMeter {
 
     public func releaseConcurrentTool() {
         concurrentToolCalls = max(0, concurrentToolCalls - 1)
+    }
+
+    /// 接近配置上限时返回当前本地估算与剩余额度，给模型决定何时收尾。
+    /// 参数使用 Run 相同的单调时基，数值为本轮累计，费用单位沿用 Host 配置。
+    func modelBudgetFeedback(nowUptime: TimeInterval) -> String? {
+        let elapsed = nowUptime - startedAtUptime
+        guard elapsed.isFinite, elapsed >= 0 else { return nil }
+        let remainingCalls = budget.maximumInferenceCalls - inferenceCalls
+        let remainingTurns = budget.maximumTurns - turns
+        let costLimit = budget.maximumEstimatedCostMicrounits
+        let nearCostLimit = costLimit > 0 && Double(estimatedCostMicrounits) / Double(costLimit) >= 0.8
+        guard elapsed / budget.maximumWallClockSeconds >= 0.8 || nearCostLimit
+            || (inferenceCalls > 0 && (remainingCalls <= 2 || remainingTurns <= 2)) else { return nil }
+        return "Run budget before this request: \(remainingCalls) inference calls, \(remainingTurns) turns, "
+            + "estimated cost \(estimatedCostMicrounits)/\(costLimit) configured microunits, "
+            + "\(Int(min(elapsed, Double(Int32.max)))) seconds elapsed. Finish within the remaining budget."
+    }
+
+    /// 检查附加提示后的完整请求能否装入输入字节和费用余额。这里只读额度，实际请求照常原子预留。
+    func fitsInferencePayload(bytes: Int, cost: Int64) -> Bool {
+        bytes >= 0 && bytes <= budget.maximumInputBytes - inputBytes
+            && cost >= 0 && cost <= budget.maximumEstimatedCostMicrounits - estimatedCostMicrounits
     }
 }
 

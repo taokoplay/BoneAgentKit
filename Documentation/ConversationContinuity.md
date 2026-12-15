@@ -67,6 +67,12 @@ let result = try await restored.send("恢复后的新用户消息")
 - 一个过大的单条用户消息、必须保留的历史或摘要输入可能稳定超过预算；当前版本不会自动分块摘要，也不保证摘要事实保真。
 - 私有状态上限为 8 MiB，单条用户消息上限为 1 MiB，历史最多 10,000 条消息，摘要正文最多 65,536 个 UTF-8 字节。超限应由 Host 处理为业务错误，而不是裁剪私有内容后继续。
 
+### 输出截断后的同轮恢复
+
+Host 可在 `BoneAgentConfiguration.outputTruncationRecovery` 提供 `BoneAgentOutputTruncationRecovery`。普通、无输出约束的 `BoneAgentConversation` 收到明确的输出截断后，由 SDK 按本轮预算和模型窗口计算更高的实际输出上限，再由 Host 确认是否继续生成。
+
+同意后只重新发起这一次推理，保留原请求中的历史、已完成的工具结果和 Provider continuation。额外推理计入本轮步骤、输入、费用和时限，且只交付完整的纯文本回复。再次截断、不能提高输出上限或 Host 拒绝时，按本轮失败处理。
+
 ## Provider 与模型限制
 
 Provider continuation 是不透明、Provider 绑定的数据。当前 Gemini 会验证并重绑定包含 `thoughtSignature` 的精确 assistant turn；裁剪、移动或改写已签名 turn 时会 fail closed。OpenAI、Anthropic 和不提供 continuation 的本地 Llama 使用各自正常的消息历史约束。模型、站点绑定、Tool schema 或上下文策略发生不兼容变化时，应新建会话或先完成 Host 侧迁移，不能强行解码后发送。
