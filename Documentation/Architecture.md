@@ -10,9 +10,9 @@ User Intent
 → Context Window Planning
 → Model Inference
 → Tool Scheduling / Authorization
-→ Tool Execution / Effect Receipt
-→ Persistence / Recovery
+→ Tool Execution (Effect Receipt for side effects)
 → Next Agent Step or Final Result
+→ Host Acceptance
 ```
 
 | Agent Harness 职责 | BoneAgentKit 实现 |
@@ -64,18 +64,17 @@ Host 的 Catalog、模型发现、Provider 连通性、图片和文本执行均�
 ## 当前运行链路
 
 ```text
-BoneAgentKit.run / runWorkflowStep
-→ BoneAgent（actor，单 Run）
+BoneAgent.run（actor，同一实例不能并发执行两个 Run）
 → BoneInferenceEngine.infer
 → 完整 Assistant Turn（text / structured / 0...N Tool Calls）
 → BoneToolCallScheduler（默认串行，显式安全时有界并行）
-→ BoneAgentToolRegistry
-→ inference / Tool result checkpoint
-→ persistence commit
-→ 安全事件
+→ BoneAgentToolRegistry + 参数与影响校验 + 按需授权
+→ 实际工具结果进入下一轮推理，直至交付或停止
 ```
 
-Workflow 使用冻结 Plan、Run/Step/Attempt 状态机、组合 Persistence、CAS revision 与 lease generation fencing。副作用通过 Effect Intent / Effect Receipt 和 Recovery Planner 对账。每次 `infer` 消耗一步；Tool 参数和结果有容量门禁。
+没有工具调用时可直接返回模型结果。普通只读任务不需要 Workflow 或存储实现。每次 `infer` 消耗一步；Tool 参数和结果有容量门禁。事件用于观察执行，不代替业务验收。
+
+需要记录步骤时显式使用 `BoneAgent.runWorkflowStep` 并绑定控制器。Workflow 使用冻结 Plan、Run/Step/Attempt 状态机、组合 Persistence、CAS revision 与 lease generation fencing。有外部影响的调用即使从普通 Run 发起也必须通过相应授权与 Effect 管线，不能因不启用长期会话而绕过。SDK 提供恢复决策，业务结果由宿主核实。见[职责审计](SDKResponsibilityAudit.md)。
 
 ## Capability 与实现事实
 

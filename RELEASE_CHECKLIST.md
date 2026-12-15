@@ -2,10 +2,10 @@
 
 ## 签发信息
 
-- 签发负责人：发布前必须填写姓名或团队角色。
-- 验证提交 SHA：发布前填写。
-- Xcode / Swift 版本：当前最低 Swift 5.9；签发环境版本必须归档。
-- 发布版本与 tag：发布前填写。
+- 签发角色：BoneAgentKit 维护者。这一版仅用于 App 集成测试，未签发生产版本。
+- 验证提交 SHA：以 `git rev-parse '0.3.0-alpha.1^{commit}'` 解引用的提交为准，与远端标签、标签构建和下游 `Package.resolved` 核对。
+- 本地环境：Xcode 27.1 / Apple Swift 6.4；不代表最低 Swift 5.9 工具链通过。
+- 预发布版本与标签：`0.3.0-alpha.1`，2026-12-15。生产验收项未完成前保持未勾选。
 
 ## 版本列车
 
@@ -21,8 +21,18 @@
 - [ ] Swift 6 strict concurrency 与 warnings-as-errors 全部通过。
 - [ ] 至少一个真实 Host 的 Debug / Release 构建通过。
 - [ ] 公开 API baseline 无意外删除。
-- [ ] Host compatibility、核心业务 Adapter、任务和持久化专项通过。
+- [ ] Host 兼容性、核心业务 Adapter 和任务专项通过。只依赖 `BoneAgentKit` 的[只读示例](Examples/ResourceReadingDemo/README.md)无须配置 Store，改变输入后实际回执与独立预期一致。
+- [ ] 授权拒绝时未执行受限操作；未知写入结果不重放；已有确认回执只补交。SDK 的 CAS、快照、恢复决策和 [SQLite 独立宿主回归](Examples/SQLiteWorkflowHost/README.md) 均通过。
+- [ ] 按[八项任务验收](Documentation/SDKResponsibilityAudit.md#八项验收与缺口)记录适用场景、证据与缺口。离线、真实模型、独立 UI 原用例和诊断结果分列；不得用其他组通过覆盖失败。
 - [ ] `git diff --check` 通过且没有未审查生成物。
+
+## 目标宿主的上线验收
+
+这部分用于验收接入方实际启用的能力，不要求普通只读 App 建库。独立宿主回归不等于生产耐久性证明；未验证的能力不得声明生产可用。以下分工不豁免前述 SDK 门禁或已承诺的版本验收。
+
+- [ ] 使用真实业务服务独立检查交付物、权限和实际操作次数。涉及外部写入时，验收幂等与回执丢失后的查询、核实和恢复。
+- [ ] 启用跨重启恢复时，验证实际存储的联合提交、重开、崩溃、数据保护、迁移和备份恢复；多进程使用时再验证独立连接与租约接管、到期和续租。
+- [ ] 使用持久资源时，验证原文引用、重新授权、保留期、配额和撤销回收。记录实际耗时、费用和目标设备开销。
 
 ## Provider Smoke
 
@@ -183,13 +193,16 @@ Host 接入步骤、旧数据与回滚策略见 [Workflow Host 迁移与发布�
 - 最低 Swift 5.9 工具链、真实 Provider、生产 Host Debug/Release、生产持久层、iOS 真机长期驻留及资源权利验收仍未关闭。本 tag 是预发布，不声明生产准入；不因本地检查通过而授予 Provider 商标/图片的再分发权利，遵循 `NOTICE.md` 既有范围。
 - `.pi/`、`.proma/`、`bone-media/` 与验证日志/构建缓存不纳入发布提交。
 
-## 0.3.0-alpha.1 模型发现与有界观察流版签发范围（2026-11-25）
+## 0.3.0-alpha.1 集成测试范围（2026-12-15）
 
-本轮版本为 `0.3.0-alpha.1`，准备在 `main` 当前候选提交上创建 annotated tag，并同步推送远端 `main` 与该 tag。不创建 GitHub Release 页面，不改写既有 tag。最终版本提交 SHA 由本地 tag 解引用和推送后的远端 tag 解引用共同核验。
+在干净的标签提交上执行 `bash Scripts/check-public-documentation.sh --verify-release`，核对运行时版本、README、CHANGELOG、远端附注标签解引用和 HEAD；标签 CI 还检查触发标签。仅在这些检查及标签构建都通过后，才向下游推荐精确版本。不要改写既有标签。
+
+- 独立 QA 原九项的历史结果为 1 通过、8 失败，生产结论仍为 NO-GO；单项复测、命令行和示例构建不能覆盖该结果。
+- 2026-11-28 的 [SDK gates](https://github.com/taokoplay/BoneAgentKit/actions/runs/46126534007) 在流控测试探针推断同名变量时编译失败。本版明确区分成员与回调快照，修复效果以本版标签构建为准。
 
 - 纳入 Provider-compatible 模型发现、OpenAI/Anthropic 兼容目录解析、同站模型路径 fallback 和匿名列表读取。候选仅来自本次上游、按发现顺序去重，名称与能力以上游为准；未请求或失败时为空并保留 `discoveryOutcome`，不合并或回退本地目录、缓存。
 - 纳入 `BoneAgent.runObservedEvents`、有界事件队列、FIFO 背压、取消唤醒、完成结果独立收口，以及 OpenAI、Anthropic、Gemini 的统一流控接入。
 - WorkflowRunnerDemo 已接入模型列表、`--bounded-stream` 离线契约验证、资源工具装配和可恢复 Agent Session。iOS Demo 模型列表在所有渠道新建或切换时不预选，打开有效列表自动请求，失败清空候选，可手填或保留已保存的 ID；未声明发现端点时不猜测地址。本地目录仅提供 Provider 配置及已选 ID 的容量、协议元数据。文件预览、PDF 布局、OCR、Office、二进制入口保留。
-- 已有 SDK 全量测试 838 项通过，WorkflowRunnerDemo 全量测试 243 项通过，Provider/Streaming 定向测试 58 项通过，公开文档检查与 `git diff --check` 通过。当前发布前会重新执行可运行检查。
+- 2026-11-25 的本地历史记录为 SDK 全量测试 838 项通过，WorkflowRunnerDemo 全量测试 243 项通过，Provider/Streaming 定向测试 58 项通过。远端 `ed488b3` 的 [SDK gates](https://github.com/taokoplay/BoneAgentKit/actions/runs/45528685983) 在 Swift 6.1.2 编译阶段失败。历史通过数不代表当前候选提交通过，须重新执行门禁。
 - 真实 Provider、生产 Host 持久层、跨进程和重启恢复、最低 Swift 5.9、iOS 真机、长响应并发 RSS、旧式 Office 和密码解密仍未关闭。本 tag 是预发布，不声明生产准入。
 - `.pi/`、`.proma/`、`bone-media/`、`.omx/`、`.bone-project-wiki/`、嵌套 Xcode 工程和其他未跟踪工作区产物不纳入发布提交。

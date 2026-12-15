@@ -1,4 +1,5 @@
 import Foundation
+import BoneAgentKit
 
 // Swift 6 模板；复制后修改 example.* 元数据、Input/Output 与 execute。
 // 保留 Codable + Sendable 强类型边界；禁止改成 [String: Any]。
@@ -17,7 +18,15 @@ struct MinimalEchoTool: BoneAgentTool {
         id: "example.echo",
         version: "1",
         title: "Echo",
-        summary: "返回输入文本"
+        summary: "返回公开示例文本",
+        wireName: "example_echo",
+        schemaVersion: 1,
+        inputSchema: .object(
+            properties: ["text": .string(enumValues: [], minimumLength: 1, maximumLength: 256)],
+            required: ["text"], additionalProperties: false
+        ),
+        // 仅限公开输入的本地处理；改变业务行为时重新评估实际影响。
+        impact: .ordinaryPublicRead
     )
 
     func execute(input: Input, context: Context) async throws -> Output {

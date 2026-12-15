@@ -4,16 +4,23 @@
 
 ## 稳定范围
 
-公开 Product：
+公开库 Product（[Package.swift](Package.swift) 另有独立可执行产品 `BoneAgentLiveProviderSmoke`）：
 
 - `BoneAgentKit`：生产 Agent、Inference、Workflow、Provider 和 Persistence 契约。
+- `BoneAgentTools`：可选内置工具、文件资源和宿主授权接入；不由核心库反向引入。
 - `BoneAgentTesting`：测试 fixture、scripted engine、recorder、assertion、crash harness 和 Host 持久化契约验收套件。
 - `BoneAgentLocalModels`：本地模型 Catalog、Artifact、安全下载、断点恢复、安装状态、安全存储、环境快照、运行规划及两阶段 Runtime Probe 契约。
 - `BoneAgentLlama`：llama Runtime seam、Probe Backend、canonical Conversation Renderer，以及默认 text-only、可显式扩展 Tool Calling 的 `BoneInferenceEngine`。
 
 最低平台：iOS 13、macOS 13。最低工具链：Swift 5.9。
 
-当前静态回归统计 491 个顶层 public 类型声明（按四个公开 Product 的 `Sources` 文件中行首 `public struct/enum/class/actor/protocol/typealias` 统计，不含内部资源 Target；输出校验新增 7 个，文本资源回读新增 8 个，图片理解输入新增 18 个，统一运行状态新增 5 个，Token/会话统计新增 10 个，观测性能策略新增 2 个，原有 441 个未删除；ImageIO 类型在 Apple 条件编译内）。该数字用于发现意外减少，不等价于完整 ABI 或 source compatibility 证明。
+2026-12-15 工作树静态盘点：五个公开库共有 668 个行首 public 类型声明。`BoneAgentKit` 376（Agent 87、Inference 181、Workflow 101、Compatibility 7），`BoneAgentTools` 136，`BoneAgentTesting` 65，`BoneAgentLocalModels` 40，`BoneAgentLlama` 51。含条件编译分支、别名、`final class` 和 `indirect enum`；不含嵌套类型、内部资源目标和可执行产品。原 491 是四库旧口径，不能据数字增长推断没有删除。兼容性仍需检查符号、签名和旧客户端编译。
+
+```bash
+rg --no-heading --with-filename '^public ((indirect|final) )?(struct|enum|class|actor|protocol|typealias) ' \
+  Sources/{BoneAgentKit,BoneAgentTools,BoneAgentTesting,BoneAgentLocalModels,BoneAgentLlama} -g '*.swift' \
+  | cut -d/ -f2 | sort | uniq -c
+```
 
 ## 1.0 候选关键入口
 
@@ -45,6 +52,7 @@
 
 ## 0.3.0-alpha.1：可选长文件读取
 
+- `BoneAgentTools.BoneFileResourceStore` 保留 `init(directory:)`，增加 `init(directory:maximumStorageBytes:)`、`storageUsage()` 和 `collectGarbage()`。`BoneFileResourceStorageUsage` 按逻辑字节报告原文、视图、元数据、总量和可回收量。旧版存档可读，引用版本和分页偏移不变；新建无 BOM UTF-8 存档使用原文复用标记，旧 SDK 不支持该布局。见[持久文件容量管理](Documentation/BuiltInTools.md#持久文件容量管理)。
 - `BoneAgentTools.BoneDiskTextResource` 公开 `descriptor`、`init(importing:name:maximumBytes:)`、`read(_:)`、`search(_:maximumScanBytes:)`；`BoneDiskTextResourceError` 提供不含路径的导入错误。作用域和模型外传授权由 Host 管理。
 - 复用现有 UTF-8 字节偏移、工具引用与返回类型，没有给 `BoneAgentKit` 的 `resource.readText` 增加新参数或持久化义务。见[接入说明](Documentation/BuiltInTools.md#读取长文件)。
 
@@ -54,10 +62,17 @@
 - 新增 `BoneEventBufferLimits`、`BoneEventBufferSnapshot`、`BoneEventStreamError`、`BoneBoundedEventStream<Element>`：单消费者、事件数/逻辑载荷/单事件限制、可取消 FIFO 发送、原生回调显式 offer 失败与容量统计。
 - 新增可选协议 `BoneInferenceFlowControlledEventStreaming`、`BoneInferenceFlowControlledHTTPTransport`。内置三家 Engine 与默认 URLSession Transport 贯通新路径，不兼容的实现明确拒绝；既有必需协议、事件 enum 和默认流入口不变。
 - 每层队列分别有界，Agent 另有一个受限完成结果槽位；已执行成功后的投递失败不改写执行事实，也不授权重跑工具。排队载荷预算不是 RSS，接入方仍负责生产并发与自身保留的数据。
-- 8 个新增顶层 public 类型属于未发布增量；不新增 Product、UI 依赖或最低平台要求，不改动现有持久化格式。详见 [实时流契约](Documentation/AgentStreaming.md#可选的有界观察流)。
+- 有界观察流不新增独立 Product、UI 依赖或最低平台要求，不改动现有持久化格式。详见 [实时流契约](Documentation/AgentStreaming.md#可选的有界观察流)。
 
-## 未发布：Agent Workflow 执行快照
+## 0.3.0-alpha.1：普通会话的可选恢复
 
+- `BoneAgentConfiguration.outputTruncationRecovery` 接受 `BoneAgentOutputTruncationRecovery`，显式确认后仅恢复本轮被截断的文本生成，不重放已完成的工具调用。见[输出截断后的同轮恢复](Documentation/ConversationContinuity.md#输出截断后的同轮恢复)。
+- `BoneContextManagementConfiguration.modelRequestedCompactionToolIDs` 由宿主指定可回读的只读工具，整理后再次读取仍须通过授权与预算检查。见[上下文压缩](Documentation/ContextCompaction.md)。
+
+## 0.3.0-alpha.1：Agent Workflow 执行快照
+
+- 新增可选 `BoneAgentExecutionSessionReconciliationStore.commitReactivation(_:)`、只读命令 `BoneAgentExecutionSessionReconciliation` 和 `BoneAgentExecutionSessionCoordinator.reactivate(after:checkpoint:effects:businessRevision:)`。仅用于已发布轮次之后的历史回执复核，要求完整业务审核与原子提交。旧 Store 不增加必需方法；缺少能力时拒绝，不降级普通提交。见[重新启用边界](Documentation/WorkflowAndRecovery.md#历史回执调和后重新启用)。
+- 快照及其引用解码复用公开构造器的字节和版本检查；合法 JSON 格式不变。内存 Store 普通提交不能由其他状态分支覆盖当前状态，终态和恢复锁不能重新绑定快照。
 - 新增 `BoneWorkflowAgentExecutionSnapshotReference`、`BoneWorkflowAgentExecutionSnapshot`、`BoneWorkflowAgentExecutionSnapshotError` 和 `BoneWorkflowAgentExecutionSnapshotStore`。普通 `BoneWorkflowAgentStepCheckpoint` 只保存绑定到 run、step、attempt、checkpoint revision 与 lease generation 的引用。
 - `BoneWorkflowAgentStepCheckpointStore` 新增 `commitWithSnapshot` 初始化入口和可选快照提交参数，允许 Host 在同一 CAS 与 lease 边界内提交快照正文和步骤 checkpoint。原三参数初始化入口继续可用，收到完整快照时明确返回 `executionSnapshotCommitUnavailable`。
 - 快照正文上限为 8 MiB，SDK 不提供默认磁盘或内存实现，不自动加密、认证、跨进程持久化或恢复。旧 checkpoint 缺少引用字段时保持可解码。

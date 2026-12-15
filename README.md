@@ -4,7 +4,7 @@
 
 **面向 Swift 应用的可控 Agent Runtime。**
 
-统一模型推理、Tool Calling、Workflow、授权、持久化与失败恢复。
+让 Swift App 复用已有业务服务，在授权范围内执行多步任务，交付可核验的结果。
 
 [![Swift 5.9+](https://img.shields.io/badge/Swift-5.9%2B-F05138?logo=swift&logoColor=white)](https://www.swift.org)
 [![iOS 13+](https://img.shields.io/badge/iOS-13%2B-111111?logo=apple)](https://developer.apple.com/ios/)
@@ -13,7 +13,7 @@
 
 </div>
 
-BoneAgentKit 在基础模型之上提供确定、可审计、可恢复的执行环境。它不绑定聊天 UI、业务数据库或 Prompt 内容仓库；App Host 保留业务领域、用户体验和持久化实现。
+配置模型、定义角色与规则、注册工具和权限，即可提交任务。SDK 负责上下文、工具调度和执行控制；App 负责业务数据、权限策略、结果验收和界面。短期只读任务不要求数据库或 Workflow；跨重启恢复才需额外接入宿主存储。
 
 ## Products
 
@@ -29,7 +29,7 @@ Provider 渠道图片由 `BoneAgentKit` 内部资源 Target 管理，不作为�
 
 ## 安装
 
-在 `Package.swift` 中精确固定已审核版本：
+`0.3.0-alpha.1` 用于 App 集成测试，不代表生产验收通过。核对标签构建与源码提交后，在 Xcode 选择 **Exact Version** 或在宿主的 `Package.swift` 中固定版本。旧版 `0.2.0-alpha.31` 不包含 `BoneAgentTools`。
 
 ```swift
 dependencies: [
@@ -40,7 +40,9 @@ dependencies: [
 ]
 ```
 
-基础运行目标：
+若只在本地联调相邻目录中的 SDK 源码，可将上述依赖替换为 `.package(path: "../BoneAgentKit")`。验证远端版本时不要保留本地覆盖。
+
+基础运行目标只需要 `BoneAgentKit`；使用内置工具时再按需添加 `BoneAgentTools`：
 
 ```swift
 .target(
@@ -63,6 +65,14 @@ dependencies: [
 > 当前为预发布版本。生产项目应精确固定版本或 revision，不要自动跟随 `main`。
 
 ## 五分钟开始
+
+想先看一次真实的工具执行？在仓库根运行下方[离线示例](Examples/ResourceReadingDemo/README.md)。脚本模型请求预览和回读，工具返回的数据由独立验收器核对，预期合计为 `5`。不需要密钥或建库。
+
+```bash
+swift run --package-path Examples/ResourceReadingDemo ResourceReadingDemo --scenario preview --values '3,4,-2'
+```
+
+已有 `engine` 和 `EchoTool` 时，以下是直接装配方式；可独立编译的示例见[快速开始](Documentation/GettingStarted.md)。
 
 ```swift
 import BoneAgentKit
@@ -205,6 +215,7 @@ Kit 负责执行控制面；App Host 负责业务 Intent、数据来源、UI、�
 ### 核心概念
 
 - [SDK 状态与路线图](Documentation/SDKStatusAndRoadmap.md)
+- [SDK 职责审计与八项任务验收](Documentation/SDKResponsibilityAudit.md)
 - [架构与模块边界](Documentation/Architecture.md)
 - [Tool Calling](Documentation/ToolCalling.md)
 - [可选内置工具 · BoneAgentTools](Documentation/BuiltInTools.md)

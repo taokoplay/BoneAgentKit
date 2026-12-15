@@ -4,12 +4,16 @@
 
 ## [Unreleased]
 
-## [0.3.0-alpha.1] - 2026-11-25
+## [0.3.0-alpha.1] - 2026-12-15
 
-本版新增 Provider 兼容模型发现和可选的有界 Agent 观察流，并将相关能力接入 WorkflowRunnerDemo。属于预发布 SDK，未完成真实 Provider、生产 Host、最低 Swift 5.9 工具链和真机验收，不代表生产准入。
+本版供 App 集成测试。普通任务只需链接 `BoneAgentKit`，不要求数据库或 Workflow。真实 Provider、生产 Host、最低 Swift 5.9 工具链、独立 UI 和真机验收尚未全部完成，不代表生产准入。
 
 ### Added
 
+- 相比 `0.2.0-alpha.31`，新增可选的 `BoneAgentTools`，提供内置工具、文件回读与 Apple 工具契约。正式 UI、业务授权及存储仍归宿主，SQLite 只用于独立故障回归。
+- 普通会话可按需启用[模型申请整理上下文](Documentation/ContextCompaction.md)和[截断后恢复](Documentation/ConversationContinuity.md)，重用已完成的工具结果。更新[快速开始](Documentation/GettingStarted.md)，通过一次真实本地工具调用核对回执。
+- [独立 SQLite 验收宿主](Examples/SQLiteWorkflowHost/README.md#会话保护和换钥) 使用库外临时密钥保护会话和私有快照，覆盖换钥竞争、事务回滚、提交前后退出及恢复去重。旧明文库不会自动接入，SDK 不接管生产密钥。
+- 已完整发布的轮次因复查历史回执锁定后，支持宿主审核、原子提交并[显式重新启用](Documentation/WorkflowAndRecovery.md#历史回执调和后重新启用)，不会重放原请求。独立 SQLite 验收程序新增旧库迁移、损坏检测和双连接调和竞争；SDK 不新增数据库依赖。
 - 可选 `BoneAgentTools` 支持将已授权的 UTF-8 文件导入会话期磁盘快照，按偏移直接回读，并在扫描预算内执行跨块字面搜索；原有内存集合与核心工具接口不变。见[长文件接入](Documentation/BuiltInTools.md#读取长文件)。
 
 - 新增可选 `runObservedEvents`、运行关联信封和单消费者有界流：贯通默认 URLSession、三家 Provider 和 Agent，支持 FIFO 背压、回调溢出显式失败、队列/单事件预算及取消唤醒。旧事件和默认入口保持可用；自定义源须明确采用流控协议。见 [实时流契约](Documentation/AgentStreaming.md#可选的有界观察流)。
@@ -17,9 +21,30 @@
 - 新增可选 Agent Workflow execution snapshot 合同：普通 Step checkpoint 保存与执行身份、revision 和 lease 绑定的快照引用，Host 可通过统一提交入口原子提交快照正文与 checkpoint。SDK 不提供默认持久化实现，旧三参数 Store 对完整快照明确拒绝。见 [Workflow 与恢复](Documentation/WorkflowAndRecovery.md#agent-执行快照引用)。
 - 运行身份与状态/Token 一致、每流序号独立；普通嵌套 Run 不继承外层观察身份。完成结果使用单独受限槽位，执行成功后的投递失败不改写执行事实或重跑工具。测试 Demo 新增 `--bounded-stream` 离线契约验证，正式 UI 继续由接入方负责。
 - 文件资源 Demo 继续覆盖 PDF 布局、OCR、Office、编码、压缩包和二进制读取；这些解析能力仍由 BoneAgentTools 核心 SDK 提供，Demo 只负责工具装配与集成验证。
+- 持久文件 Store 新增逻辑用量查询、可选总配额和显式孤儿回收。新导入的无 BOM UTF-8 文本复用原文，旧版独立视图继续可读；同目录写入方应统一升级。见[容量管理](Documentation/BuiltInTools.md#持久文件容量管理)。
 
 ### Fixed
 
+- 快照解码拒绝空正文和无效引用；普通内存提交不能用相同版本的其他分支复活终态。快照或调和写入的确认值与预期不符时按提交结果未知处理。
+- Effect 恢复拒绝错绑、异常代次及损坏回执。带 Session 的调用须提供完整 `expectedScope`；旧无 Session 记录仍兼容。待对账或跨代恢复写入未确认时停止继续调度，返回的恢复决策使用锁定后的控制代次。见[跨代对账](Documentation/WorkflowAndRecovery.md#回执丢失与跨代对账)和 [SQLite 离线验收](Examples/SQLiteWorkflowHost/README.md)。
+- 修复 Swift 6.1 下统计环形缓存的跨文件初始化和流控测试的元组类型推断问题；iOS 构建检查覆盖 `BoneAgentTools`，签发时额外核对远端标签和构建提交。
+- 长期 Session 可从 `active` 完成；暂停后需要显式恢复。成功轮次将 `active` 与新快照一起写入，减少一次持久化提交。
+- 快照联合提交结果未知时，原协调器拒绝再次接管该会话；跨实例继续执行前仍需宿主对账。
+- 单次和批量工具共用准入与执行管线；宿主准备进度或授权上下文失败时，`collectAll` 不再继续请求模型。
+- 推理请求的预算计量与获准的调试日志复用一次编码，保留原有逐次图片计费口径。
+- Office 文本分页保持 UTF-8 边界；收集单个 XML 条目时不再按每个 64 KiB 窗口重复解压。
+
+### Migration
+
+- 普通任务仍使用 `BoneAgent.run`。长期会话暂停后须先显式恢复，写入结果未知时先对账；共享持久文件目录的开发版宿主应统一升级，旧实现不识别新的原文复用布局。详见[升级说明](Documentation/PackageIntegration.md)。
+
+## [0.2.0-alpha.31] - 2026-11-18
+
+本版修复旧版 Foundation 的供应商目录加载问题，公开 API 和平台下限不变。
+
+### Fixed
+
+- 在输出供应商和模型的文档 URL 时做 UTF-8 百分号编码，保留已有转义及 HTTPS 校验。智谱 GLM-5.2 与 GLM-5.1 的中文文档路径不再阻塞旧版系统的内置目录加载；源目录及 API 地址不变。
 - 对齐运行状态与统计文档：区分 `currentStatus.tokens` 与 `currentTokens`，说明工具执行通知、流取消清理、模型/摘要尝试耗时及 revision 0 会话恢复的实际边界。
 - 修正文档中的文本分页字节范围、reasoning profile 要求和优先向上选档规则，并调整 reasoning 示例参数顺序。
 - 将 API 基线中的已发布能力标注到当前版本，修正 `BoneInferenceService` 的公开注入入口并同步接入说明。以上为文档修正，SDK 行为不变。

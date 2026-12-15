@@ -4,7 +4,7 @@
 
 ## 已确认的项目约束
 
-既有项目记忆以 [.bone-project-wiki 的记忆索引](.bone-project-wiki/memory/MEMORY.md) 为入口，按索引阅读原始记录；不要手工改写插件生成的索引。
+核心 SDK 只提供可复用能力，不依赖宿主 UI；界面交互只在测试 Demo 中示范，正式产品的页面、布局与呈现由接入方负责。公开职责边界以 [架构说明](Documentation/Architecture.md) 为准；本文件及公开文档应在干净检出中独立可读，不依赖机器私有 wiki 或插件生成的记忆索引。
 
 ## 长文件读取决策
 
@@ -114,7 +114,7 @@
 
 - 2026-11-25，本轮新增 Provider-compatible 模型发现、OpenAI/Anthropic 兼容响应解析、endpoint fallback、`BoneAgent.runObservedEvents`、有界事件队列、背压、取消和完成结果独立收口。OpenAI、Anthropic、Gemini 已接入统一流控协议。
 - 2026-11-25，SwiftPM 构建通过，Provider/Streaming 定向测试 58 项通过。内置工具组数量断言已从 11 同步为 14，完整 SwiftPM 测试共 838 项通过、0 失败。
-- 2026-11-25，公开文档新增 `Documentation/SDKStatusAndRoadmap.md`，统一记录已实现、已测试、Demo 已接入、生产待验收和后续计划。JSONL 适合轻量日志或单进程 Store，SQLite 仍是生产事务 Store 的后续方向，大文件正文继续使用 Blob 引用。
+- 2026-11-25，公开文档新增 `Documentation/SDKStatusAndRoadmap.md`，统一记录已实现、已测试、Demo 已接入、生产待验收和后续计划。原有的通用 JSONL 与生产 SQLite 规划已由 2026-12-15 的[职责审计](Documentation/SDKResponsibilityAudit.md)取代：普通任务无须建库，长期恢复按需使用宿主的存储实现。
 - 2026-11-25，`omx setup` 因写入用户目录配置遇到 `EPERM`，不影响项目内构建和测试。Nowledge Mem 查询命令在当前环境不可用，服务仍未提供可用的跨工具检索结果。
 - 2026-12-14，用户明确所有渠道的账号模型候选只取本次上游结果，不预选、合并或回退本地型号和缓存。保留用户选中或手填的 ID，将推理所需的已选模型元数据与候选来源分离；未配置支持当前凭据的发现端点时不猜测请求地址。
 

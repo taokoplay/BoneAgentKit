@@ -61,6 +61,23 @@ Fixture 不提供 cassette recorder，不自动落盘，不记录 URL query、He
 
 2026-11-06 最终工作树以 Swift 6.4 / Xcode 27.1 验证：strict concurrency + warnings-as-errors（Swift 5 模式）及显式 Swift 6 各 1023 项通过，Release 严格并发构建、四个公开 Product 的 `arm64-apple-ios13.0-simulator` 直接模块编译、示例 Swift 5/6 类型检查和文档/差异检查通过。构建关闭代码索引并限制并行数以减少临时磁盘占用；未进行真机长期驻留、真实付费 Provider 或最低 Swift 5.9 工具链测试。
 
+## 离线资源基线
+
+macOS 下运行 `bash Scripts/check-resource-baseline.sh`。脚本一次构建 Debug 测试，然后独立启动两个 XCTest 进程，打印 JSON 指标，并在临时目录保留 `summary.json` 和日志。常规 `swift test` 跳过这两个基线入口；手动触发 SDK gates 才单独执行。运行前构建卷与临时卷须各有至少 8 GiB 可用，运行时低于 3 GiB 停止。脚本按断言和指标完整性判定，不用机器耗时当作合格阈值。
+
+- 文件：顺序写入 100 MiB 合成 UTF-8 文件，分开计时生成、真实 `BoneFileResourceStore` 导入、新实例首次尾读及 256 个 4 KiB 热页。核对首中尾、页游标与删除来源后的可读性。源文件和 Store 分开计量，分配字节数不是 APFS 独占块数。首次尾读包含完整性校验，不代表系统冷缓存，也不表示模型已理解全文。
+- 会话：16 个并发会话各执行 500 轮，启用上下文管理并核对统计、导出大小和释放。取消从确定进入可取消的离线引擎后计时，到 `send` 抛出取消结束；不代表网络或文件导入取消延迟。
+- `peak_rss_bytes` 是各测试进程的峰值，含运行器、夹具和断言，不是 SDK 增量内存或 iOS 真机上限。长会话只导出到内存，不测数据库吞吐。
+
+2026-12-14 本机样本（macOS arm64、Swift 6.4、Debug），来源为 100 MiB 无 BOM 的 UTF-8 合成文件，不计入 Store：
+
+| 存储方式 | Store 逻辑字节 | 导入 | 新实例首次尾读 | 256 页热读 | 进程峰值 RSS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 原文与视图分开 | 209,715,659 | 0.510 秒 | 0.072 秒 | 0.058 秒 | 29.2 MiB |
+| 复用原文 | 104,858,063 | 0.313 秒 | 0.075 秒 | 0.044 秒 | 28.6 MiB |
+
+复用后保留一份原文和 463 字节元数据，逻辑占用约减半。基线独立遍历并核对 `storageUsage()`，要求无额外视图、无孤儿，且总量小于来源加 64 KiB。此空间约束不适用于带 BOM、转码或历史双份存档。同轮 8,000 轮会话耗时 2.00 秒，进程峰值 RSS 32.8 MiB。表中耗时和 RSS 是单次观测，不能据此承诺延迟或内存上限。
+
 ## 推荐矩阵
 
 ```bash
@@ -73,6 +90,7 @@ swift test --filter WorkflowStepControllerTests
 swift test --filter WorkflowRecoveryTests
 swift test --filter PersistenceContractTests
 swift test --filter AuthorizationContractTests
+swift run --package-path Examples/SQLiteWorkflowHost SQLiteWorkflowHost
 swift run BoneAgentLiveProviderSmoke --dry-run
 bash Scripts/check-public-documentation.sh
 git diff --check
@@ -83,6 +101,12 @@ git diff --check
 ## 事件和 Checkpoint
 
 `BoneAgentEvent` 的兼容观察序列是 `runStarted → toolCallStarted → toolCallFinished → runFinished`，它不是持久事实源。Workflow Agent Step 在 inference response 和 Tool result 后先 persistence commit，再发布 Workflow 安全事件。取消测试需同时断言：cancel 意图已持久化、迟到结果未提交、终态不可复活。
+
+`swift test --filter AgentExecutionSessionCoordinatorTests` 覆盖联合提交前失败、写入成功但回执丢失、旧版 `running` 与新快照并存、暂停和完成。macOS 用独立 XCTest 进程写入一份合成记录并退出，父进程重新加载、核对首轮消息与下一轮请求次数；其他平台仅重建 Store。该用例不模拟掉电或强杀，也不验证生产数据库的事务隔离。
+
+`AgentExecutionSessionTests` 和 `AgentExecutionSessionCoordinatorTests` 还覆盖快照解码、跨分支非法提交、缺失或重复 Effect、错误步骤、业务版本冲突、调和写后丢失确认和旧 Store 写后抛错。普通提交不享有调和接口的明确拒绝语义。
+
+[独立 SQLite 测试宿主](../Examples/SQLiteWorkflowHost/README.md) 另行运行十三组检查，覆盖两个连接竞争同一版本和七个子进程直接退出点。格式检查验证旧库事务迁移、回滚、坏表、坏行及 16 MiB 边界。会话保护检查以库外随机钥验证 8 MiB 快照、重算外层摘要后的篡改拒绝、明文降级、在途拒绝换钥、并发换钥及轮换提交前后退出。首轮归档验收检查双连接调和、重开去重和新输入的推理次数。独立业务库另查唯一写入、缺失与错绑证据、逻辑时钟到期竞争、查询期间换代、拒绝迟到写入和重复补交。常规 CI 在 Swift 6 严格模式运行；它不是接入方的生产数据库、密钥托管或远端服务测试。
 
 ## 真实 Provider
 
@@ -103,10 +127,12 @@ swift run BoneAgentLiveProviderSmoke --live --confirm-network-and-costs \
 
 `.github/workflows/ci.yml` 运行默认、严格并发、显式 Swift 6、Release、文档和无网络 smoke 门禁。配置存在不等于远端运行通过；不使用真实 Provider 凭据。
 
+下列工程构建须使用支持 iOS 13 部署目标的 Xcode。本机 Xcode 27.1 的模拟器工程构建最低接受 iOS 15；在该环境应分开记录 iOS 15 的产品构建和 `swiftc -target arm64-apple-ios13.0-simulator` 的直接模块编译。两者都不能替代 iOS 13 的完整工程构建或真机运行。
+
 ```bash
 set -euo pipefail
 for destination in 'generic/platform=iOS Simulator' 'generic/platform=iOS'; do
-  for scheme in BoneAgentKit BoneAgentTesting BoneAgentLocalModels BoneAgentLlama; do
+  for scheme in BoneAgentKit BoneAgentTools BoneAgentTesting BoneAgentLocalModels BoneAgentLlama; do
     xcodebuild -scheme "$scheme" -destination "$destination" \
       -configuration Release IPHONEOS_DEPLOYMENT_TARGET=13.0 \
       ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO build

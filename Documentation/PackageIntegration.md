@@ -7,17 +7,21 @@ BoneAgentKit 通过独立 Git 仓库中的 Swift Package 分发。调用方应�
 ```swift
 .package(
     url: "https://github.com/taokoplay/BoneAgentKit.git",
-    exact: "<approved-version>"
+    exact: "0.3.0-alpha.1"
 )
 ```
 
 基础调用方只需依赖 `BoneAgentKit`；本地模型基础设施和 Adapter 是独立 Product，不会因基础依赖自动启用。
 
-Git Tag 是 SwiftPM 依赖解析的版本事实源。`BoneAgentKitVersion.current` 是供日志、诊断和兼容检查使用的运行时镜像，不会替代或自动创建 Tag；每次发布必须同步更新源码常量、README、CHANGELOG 与 Tag。当前预发布版本为 `0.3.0-alpha.1`。
+Git Tag 是 SwiftPM 依赖解析的版本事实源。`BoneAgentKitVersion.current` 是供日志、诊断和兼容检查使用的运行时镜像。`0.3.0-alpha.1` 仅供集成测试。核对 `Package.resolved` 中的版本和 revision 与标签指向的源码提交一致。`.package(path: "../BoneAgentKit")` 仅用于本地联调，不能证明标签可解析。
 
 ## 从 0.2.0-alpha.31 迁移到 0.3.0-alpha.1
 
-将 SwiftPM 精确版本更新为 `0.3.0-alpha.1` 并重新解析依赖。本版新增兼容网关模型发现、模型列表匿名读取与同站路径 fallback，以及可选的有界 Agent 观察流。默认 `BoneAgent.run`、既有事件入口、工具调用和持久化格式保持兼容。
+确认标签构建通过并审核提交后，再将 SwiftPM 精确版本更新为 `0.3.0-alpha.1` 并重新解析依赖。本版新增可选的 `BoneAgentTools`、兼容网关模型发现和有界 Agent 观察流。普通 `BoneAgent.run` 不需要建库。使用持久化能力时，请额外检查下列迁移边界。
+
+- 使用[持久文件存储](BuiltInTools.md#持久文件容量管理)的开发版宿主可读取旧存档。新导入的无 BOM UTF-8 文件可以复用原文，旧实现无法读取新布局；同目录写入方应统一升级，回滚前先核对存档兼容性。
+
+- 使用长期 Session 的宿主在暂停后须先调用 `resume` 再调用 `run`；未来调度不能隐式恢复。每轮成功时 `active` 与新快照通过一次联合提交写入，宿主应读取 Store 返回的 revision，不应按历史提交次数推算版本。
 
 - `BoneInferenceService.modelList(forProvider:configuration:)` 覆盖 OpenAI-compatible 和 Anthropic-compatible 模型列表，支持当前基址下的声明路径、匿名读取及兼容网关同站路径 fallback。候选仅来自本次上游、按发现顺序去重，名称与能力以上游为准；未请求或失败时为空并保留 `discoveryOutcome`，不合并或回退本地目录、缓存。未声明发现端点的渠道不猜测地址；本地目录仍可为 Provider 配置及已选 ID 提供容量、协议元数据，执行能力仍需 Host 证据验证。
 - `BoneAgent.runObservedEvents` 提供带 `runID` 和本流 `sequence` 的观察信封。使用有界流控 Engine 时，队列、单事件载荷和取消均有明确预算。自定义 Engine 需要实现对应的流控协议才能获得端到端背压。

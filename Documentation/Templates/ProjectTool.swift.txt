@@ -1,4 +1,5 @@
 import Foundation
+import BoneAgentKit
 
 // Swift 6 模板：项目 Service 独立于 Agent，可被 UI、Tool、测试直接复用。
 protocol ProjectLookupService: Sendable {
@@ -25,17 +26,26 @@ struct LookupProjectItemTool: BoneAgentTool {
         id: "project.lookup-item",
         version: "1",
         title: "Lookup project item",
-        summary: "通过项目 Service 查询条目标题"
+        summary: "通过本地 Service 查询已授权条目标题",
+        wireName: "project_lookup_item",
+        schemaVersion: 1,
+        inputSchema: .object(
+            properties: ["itemID": .string(enumValues: [], minimumLength: 1, maximumLength: 128)],
+            required: ["itemID"], additionalProperties: false
+        ),
+        // 本例只读用户私有数据；联网或写入必须重新声明影响并接入相应授权管线。
+        impact: .init(dataAccess: .userPrivate, externalTransmission: .none, stateChange: .none,
+                      economic: .none, userVisible: .none, permissionChange: .none)
     )
 
     func execute(input: Input, context: Context) async throws -> Output {
+        // 服务逐次检查用户和条目范围，只返回允许交给当前模型的字段。
         let title = try await context.service.title(for: input.itemID)
         return Output(title: title)
     }
 }
 
-// 组装点：
-// let context = ProjectToolContext(service: ExistingProjectService())
-// let registry = try BoneAgentToolRegistry(
-//     tools: [BoneAnyAgentTool(LookupProjectItemTool())]
-// )
+// 在确认用户授权和模型数据边界后，由宿主设置 toolImpactPolicy 并注入服务：
+// try BoneAgentBuilder(inferenceEngine: engine).withTool(LookupProjectItemTool())
+//     .withContext(ProjectToolContext(service: service)).withConfiguration(configuration).build()
+// 默认策略会拒绝私有读取。策略上限不代替服务内的逐条授权。

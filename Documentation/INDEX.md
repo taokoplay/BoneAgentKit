@@ -6,13 +6,11 @@
 
 | 文档 | 适用场景 |
 | --- | --- |
-| [5 分钟快速开始](GettingStarted.md) | 定义第一个 Engine、Tool 和 Agent，查询渠道模型列表 |
+| [5 分钟快速开始](GettingStarted.md) | 只链接核心库，离线执行工具并核验回执，无需建库 |
 | [Swift Package 接入](PackageIntegration.md) | 固定版本、0.2.0-alpha.31 → 0.3.0-alpha.1 迁移及历史兼容说明、选择 Product、验证依赖方向 |
 | [Provider 与 Tool 扩展](ProviderIntegration.md) | 接入模型 SDK、Provider、Tool 和业务 Service |
 | [模型元数据与思考参数](ModelMetadataAndReasoning.md) | models.dev 来源边界、Host profile、思考参数映射与私有续接 |
-| [MinimalWorkflowHost](../Examples/MinimalWorkflowHost/README.md) | 编译运行独立 Host Fixture |
 | [ResourceReadingDemo](../Examples/ResourceReadingDemo/README.md) | 一条命令演示预览、压缩、回读和验收；另附六场景自动核验脚本 |
-| [WorkflowRunnerDemo](../Examples/WorkflowRunnerDemo/README.md) | 默认/自定义流程、规划权限、Prompt 组装与回执丢失的可运行原型 |
 | [SDK 状态与路线图](SDKStatusAndRoadmap.md) | 已实现能力、测试和 Demo 接入状态、生产验收缺口与后续计划 |
 
 ## 核心概念
@@ -46,6 +44,10 @@
 
 | 文档 | 内容 |
 | --- | --- |
+| [SDK 职责审计与八项任务验收](SDKResponsibilityAudit.md) | 核心、可选与宿主职责，现有证据和真实业务缺口 |
+| [WorkflowRunnerDemo](../Examples/WorkflowRunnerDemo/README.md) | 可选工作流、规划权限、Prompt 组装与回执丢失的可运行原型 |
+| [MinimalWorkflowHost](../Examples/MinimalWorkflowHost/README.md) | 独立 Workflow 接口兼容测试，不是普通任务的最小依赖 |
+| [SQLiteWorkflowHost](../Examples/SQLiteWorkflowHost/README.md) | 独立合成库的事务、进程退出和回执对账回归，不是生产数据库产品 |
 | [Testing 与 Harness](Testing.md) | Product 隔离、Host 持久化契约验收、测试矩阵、事件和排错 |
 | [Agent 多场景任务验收](AgentTaskAcceptance.md) | 真实工具执行、独立交付验收、预期拒绝与脚本模型边界 |
 | [安全与隐私](SecurityAndPrivacy.md) | 数据边界、日志、Endpoint 和真实 Smoke |

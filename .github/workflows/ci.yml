@@ -11,14 +11,26 @@ jobs:
           fetch-depth: 0
       - name: Toolchain
         run: swift --version && xcodebuild -version
+      - name: Check public documentation and release version
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            bash Scripts/check-public-documentation.sh --verify-release
+          else
+            bash Scripts/check-public-documentation.sh
+          fi
       - run: swift test
       - run: swift test -Xswiftc -strict-concurrency=complete -Xswiftc -warnings-as-errors
       - run: swift test -Xswiftc -swift-version -Xswiftc 6 -Xswiftc -strict-concurrency=complete -Xswiftc -warnings-as-errors
       - run: swift build -c release -Xswiftc -strict-concurrency=complete -Xswiftc -warnings-as-errors
       - name: Independent Host fixture
         run: swift run --package-path Examples/MinimalWorkflowHost -Xswiftc -swift-version -Xswiftc 6 -Xswiftc -strict-concurrency=complete -Xswiftc -warnings-as-errors MinimalWorkflowHost
+      - name: SQLite Host transactions and process recovery
+        timeout-minutes: 15
+        run: swift run --package-path Examples/SQLiteWorkflowHost -Xswiftc -swift-version -Xswiftc 6 -Xswiftc -strict-concurrency=complete -Xswiftc -warnings-as-errors SQLiteWorkflowHost
+      - name: Offline file and long-session baseline
+        if: github.event_name == 'workflow_dispatch'
+        run: bash Scripts/check-resource-baseline.sh
       - run: swift run BoneAgentLiveProviderSmoke --dry-run
-      - run: bash Scripts/check-public-documentation.sh
       - name: Check committed whitespace
         env:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
@@ -35,7 +47,7 @@ jobs:
         run: |
           set -euo pipefail
           for destination in 'generic/platform=iOS Simulator' 'generic/platform=iOS'; do
-            for scheme in BoneAgentKit BoneAgentTesting BoneAgentLocalModels BoneAgentLlama; do
+            for scheme in BoneAgentKit BoneAgentTools BoneAgentTesting BoneAgentLocalModels BoneAgentLlama; do
               xcodebuild -scheme "$scheme" -destination "$destination" -configuration Release \
                 IPHONEOS_DEPLOYMENT_TARGET=13.0 ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO build
             done
