@@ -57,12 +57,15 @@ final class AgentExecutionSessionTests: XCTestCase {
 
     func testTerminalStateCannotResume() throws {
         let session = try fixture()
-        let completed = try session.transitioned(to: .cancelled)
-        XCTAssertThrowsError(try completed.transitioned(to: .active)) {
-            XCTAssertEqual($0 as? BoneAgentExecutionSessionError, .invalidTransition)
-        }
-        XCTAssertThrowsError(try completed.acquiringLease()) {
-            XCTAssertEqual($0 as? BoneAgentExecutionSessionError, .terminalState)
+        // 完成和取消都是不可恢复的终态，不能再取得新租约。
+        for state in [BoneAgentExecutionSessionState.completed, .cancelled] {
+            let terminal = try session.transitioned(to: state)
+            XCTAssertThrowsError(try terminal.transitioned(to: .active)) {
+                XCTAssertEqual($0 as? BoneAgentExecutionSessionError, .invalidTransition)
+            }
+            XCTAssertThrowsError(try terminal.acquiringLease()) {
+                XCTAssertEqual($0 as? BoneAgentExecutionSessionError, .terminalState)
+            }
         }
     }
 
@@ -88,9 +91,13 @@ final class AgentExecutionSessionTests: XCTestCase {
         } catch {
             XCTAssertEqual(error as? BoneAgentExecutionSessionError, .revisionConflict)
         }
-        let running = try paused.transitioned(to: .running)
+        XCTAssertThrowsError(try paused.transitioned(to: .running)) {
+            XCTAssertEqual($0 as? BoneAgentExecutionSessionError, .invalidTransition)
+        }
+        // 即便恢复迁移合法，使用旧租约的写入也必须被拒绝。
+        let resumed = try paused.transitioned(to: .active)
         do {
-            _ = try await store.commit(running, expectedRevision: paused.revision, leaseGeneration: 0)
+            _ = try await store.commit(resumed, expectedRevision: paused.revision, leaseGeneration: 0)
             XCTFail("旧 lease 不应提交新状态")
         } catch {
             XCTAssertEqual(error as? BoneAgentExecutionSessionError, .leaseConflict)
@@ -121,6 +128,50 @@ final class AgentExecutionSessionTests: XCTestCase {
         } catch {
             XCTAssertEqual(error as? BoneAgentExecutionSessionError, .identityReused)
         }
+    }
+
+    /// 同一旧版本可以派生多个合法分支，只有持久化的那条分支能决定下一次迁移。
+    func testOrdinaryCommitCannotReplaceLockedOrTerminalStateWithSiblingBranch() async throws {
+        // 旁支与目标的身份、版本和租约完全一致，仅前驱状态不同。
+        let source = try fixture().acquiringLease()
+        let sibling = try source.transitioned(to: .paused).transitioned(to: .active)
+        for terminal in [try source.transitioned(to: .completed), try source.transitioned(to: .cancelled),
+                         try source.transitioned(to: .recoveryRequired, attention: .recovery(reason: .effectReceiptUnknown))] {
+            // 一次测试使用独立 Store，验证普通 CAS 不能解除终态。
+            let store = BoneInMemoryAgentExecutionSessionStore()
+            _ = try await store.open(terminal)
+            do {
+                _ = try await store.commit(sibling, expectedRevision: terminal.revision, leaseGeneration: terminal.leaseGeneration)
+                XCTFail("旁支绕过了持久化状态机")
+            } catch {
+                XCTAssertEqual(error as? BoneAgentExecutionSessionError, .invalidTransition)
+            }
+            let persisted = try await store.load(sessionID: terminal.sessionID)
+            XCTAssertEqual(persisted.state, terminal.state)
+        }
+    }
+
+    /// 从持久化 JSON 恢复必须执行和直接构造时相同的引用及私有正文校验。
+    func testSnapshotDecodingRejectsInvalidCountersIdentifiersAndEmptyState() throws {
+        // 先编码合法样本，每次仅替换一个受约束的字段。
+        let reference = try BoneWorkflowAgentExecutionSnapshotReference(
+            referenceID: "snapshot", schemaVersion: 1, runID: .init("run"), stepID: .init("step"),
+            attemptID: .init("attempt"), conversationRevision: 0, contextRevision: 0,
+            effectLedgerRevision: 0, checkpointRevision: 1, leaseGeneration: 1)
+        let encoded = try JSONEncoder().encode(reference)
+        for field in ["referenceID", "schemaVersion", "checkpointRevision", "leaseGeneration"] {
+            // 使用类型正确的非法值，避免测试只覆盖 JSON 类型错误。
+            var object = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+            object[field] = field == "referenceID" ? "bad/id" as Any : 0
+            XCTAssertThrowsError(try JSONDecoder().decode(BoneWorkflowAgentExecutionSnapshotReference.self,
+                from: JSONSerialization.data(withJSONObject: object)), field)
+        }
+        // 空的 Base64 字符串仍是合法 Data，业务层必须拒绝。
+        let snapshot = try BoneWorkflowAgentExecutionSnapshot(reference: reference, privateConversationState: Data([1]))
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(snapshot)) as? [String: Any])
+        object["privateConversationState"] = ""
+        XCTAssertThrowsError(try JSONDecoder().decode(BoneWorkflowAgentExecutionSnapshot.self,
+            from: JSONSerialization.data(withJSONObject: object)))
     }
 
     func testConfigurationBindingAndSnapshotIdentityAreValidated() throws {

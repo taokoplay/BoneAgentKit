@@ -24,6 +24,15 @@ private actor RecoveryStore: BoneWorkflowEffectStore {
     private var queries = 0
     private var events = 0
     private var grant: BoneAuthorizationGrant
+    /// 故意注入越权或矛盾的 Host 返回值，验证 SDK 自身的恢复边界。
+    private var snapshotOverride: BoneEffectRecoverySnapshot?
+    /// 统计恢复写入调用；即使 Host 拒绝写入，也必须检测到 SDK 曾越过边界。
+    private var recoveryMutations = 0
+
+    /// 设置不经 Host 身份检查的快照；入参为测试事实，无返回值。
+    func overrideSnapshot(_ snapshot: BoneEffectRecoverySnapshot) { snapshotOverride = snapshot }
+    /// 返回恢复写入次数，供拒绝路径断言没有调用 Store 写入。
+    func recoveryMutationCount() -> Int { recoveryMutations }
 
     init(cut: RecoveryCut, grant: BoneAuthorizationGrant) { self.cut = cut; self.grant = grant }
     func takeover() { generation += 1 }
@@ -98,23 +107,27 @@ private actor RecoveryStore: BoneWorkflowEffectStore {
         events += 1
     }
     func recoverySnapshot(effectID: BoneEffectID, currentLeaseGeneration: UInt64) throws -> BoneEffectRecoverySnapshot? {
+        if let snapshotOverride { return snapshotOverride }
         try fence(currentLeaseGeneration)
         guard let intent else { return nil }
         guard intent.id == effectID else { throw RecoveryFault.invariant }
         return .init(intent: intent, receipt: receipt, stepCommitted: committed, cancellationPersisted: cancelled)
     }
     func persistOutcomeUnknown(effectID: BoneEffectID, currentLeaseGeneration: UInt64) throws {
+        recoveryMutations += 1
         try fence(currentLeaseGeneration)
         guard intent?.id == effectID, intent?.phase == .executionStarted, receipt == nil else { throw RecoveryFault.invariant }
         unknown = true
     }
     func resumePreparedEffect(effectID: BoneEffectID, expectedExecutionLeaseGeneration: UInt64, currentLeaseGeneration: UInt64) throws {
+        recoveryMutations += 1
         try fence(currentLeaseGeneration)
         let old = try execution(effectID, expectedExecutionLeaseGeneration)
         guard old.phase == .intentPersisted, receipt == nil, !cancelled else { throw RecoveryFault.invariant }
         intent = try copy(old, phase: old.phase, lease: currentLeaseGeneration)
     }
     func commitRecoveredReceipt(effectID: BoneEffectID, receiptLeaseGeneration: UInt64, currentLeaseGeneration: UInt64) throws {
+        recoveryMutations += 1
         try fence(currentLeaseGeneration)
         _ = try execution(effectID, receiptLeaseGeneration)
         guard let receipt, receipt.effectID == effectID, receipt.leaseGeneration == receiptLeaseGeneration else { throw RecoveryFault.invariant }
@@ -135,6 +148,248 @@ private actor RecoveryStore: BoneWorkflowEffectStore {
 }
 
 final class WorkflowRecoveryTests: XCTestCase {
+    /// 构造指定身份、代次和阶段的持久化事实；返回供恶意 Host 与 Planner 共用的快照。
+    private static func recoverySnapshot(
+        effectID: BoneEffectID? = nil,
+        sessionID: String? = nil,
+        runID: BoneRunID? = nil,
+        stepID: BoneStepID? = nil,
+        attemptID: BoneAttemptID? = nil,
+        generation: UInt64 = 1,
+        phase: BoneEffectPhase = .executionStarted,
+        receipt: BoneEffectReceipt? = nil,
+        committed: Bool = false
+    ) throws -> BoneEffectRecoverySnapshot {
+        // Intent 保留原有构造契约，零代次事实由恢复边界负责拒绝。
+        let intent = try BoneEffectIntent(id: effectID ?? .init("effect"), sessionID: sessionID, runID: runID ?? .init("run"),
+            stepID: stepID ?? .init("step"), attemptID: attemptID ?? .init("attempt"), toolCallID: .init("call"),
+            recoveryStrategy: .nonRecoverableRequiresUserDecision, idempotencyKey: nil,
+            argumentsDigest: String(repeating: "a", count: 64), phase: phase, leaseGeneration: generation)
+        return .init(intent: intent, receipt: receipt, stepCommitted: committed, cancellationPersisted: false)
+    }
+
+    /// 调用指定恢复入口；布尔参数区分显式补交与恢复决策，返回实际恢复动作。
+    private static func recover(
+        _ store: RecoveryStore,
+        commit: Bool,
+        generation: UInt64 = 2,
+        scope: BoneWorkflowEffectRecoveryScope? = nil
+    ) async throws -> BoneWorkflowRecoveryAction {
+        if commit {
+            return try await pipeline(store).commitRecoveredReceipt(effectID: .init("effect"),
+                currentLeaseGeneration: generation, expectedScope: scope)
+        }
+        return try await pipeline(store).recoveryAction(effectID: .init("effect"),
+            currentLeaseGeneration: generation, expectedScope: scope)
+    }
+
+    /// 两个公开恢复入口均须拒绝错绑 Effect、缺失 Session 范围与各维度的范围错配。
+    func testRecoveryEntrypointsRejectWrongIdentityBeforeAnyMutation() async throws {
+        // 当前请求的完整恢复范围，分别与每一项错误事实对比。
+        let scope = try BoneWorkflowEffectRecoveryScope(sessionID: "session", runID: .init("run"),
+            stepID: .init("step"), attemptID: .init("attempt"))
+        // 原 matches 将 nil Session 当通配，但不能用于恢复带 Session 的事实。
+        let wildcardScope = try BoneWorkflowEffectRecoveryScope(runID: .init("run"),
+            stepID: .init("step"), attemptID: .init("attempt"))
+        // prepared、已执行和已提交窗口都不能绕过入口身份校验。
+        for phase: BoneEffectPhase in [.intentPersisted, .executionStarted] {
+            for committed in [false, true] {
+                // 每个用例只破坏一项归属；nil 范围仅对无 Session 的旧事实合法。
+                let cases: [(BoneEffectRecoverySnapshot, BoneWorkflowEffectRecoveryScope?)] = [
+                    (try Self.recoverySnapshot(effectID: .init("other"), phase: phase, committed: committed), nil),
+                    (try Self.recoverySnapshot(sessionID: "session", phase: phase, committed: committed), nil),
+                    (try Self.recoverySnapshot(sessionID: "session", phase: phase, committed: committed), wildcardScope),
+                    (try Self.recoverySnapshot(sessionID: "other", phase: phase, committed: committed), scope),
+                    (try Self.recoverySnapshot(sessionID: "session", runID: .init("other"), phase: phase, committed: committed), scope),
+                    (try Self.recoverySnapshot(sessionID: "session", stepID: .init("other"), phase: phase, committed: committed), scope),
+                    (try Self.recoverySnapshot(sessionID: "session", attemptID: .init("other"), phase: phase, committed: committed), scope)
+                ]
+                for (snapshot, expectedScope) in cases {
+                    for hasReceipt in [false, true] {
+                        // 回执即使正确绑定返回的 Intent，仍不能替代请求身份与范围检查。
+                        let receipt = try BoneEffectReceipt(effectID: snapshot.intent.id, outcome: .succeeded,
+                            resultDigest: String(repeating: "a", count: 64), leaseGeneration: 1)
+                        let suppliedSnapshot = BoneEffectRecoverySnapshot(intent: snapshot.intent,
+                            receipt: hasReceipt ? receipt : nil, stepCommitted: committed, cancellationPersisted: false)
+                        for commit in [false, true] {
+                            // Store 故意跳过自身校验，确保失败来自 SDK。
+                            let (store, _) = try Self.setup(.beforeIntent)
+                            await store.overrideSnapshot(suppliedSnapshot)
+                            do {
+                                _ = try await Self.recover(store, commit: commit, scope: expectedScope)
+                                XCTFail("Invalid recovery identity accepted")
+                            } catch {
+                                XCTAssertEqual(error as? BoneWorkflowToolExecutionError, .identityMismatch)
+                            }
+                            let mutations = await store.recoveryMutationCount()
+                            XCTAssertEqual(mutations, 0)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// 零代次和未来代次不能接管 prepared、补交 Receipt 或冒充已完成。
+    func testRecoveryEntrypointsRejectInvalidFactGenerations() async throws {
+        for generation: UInt64 in [0, 3] {
+            for phase: BoneEffectPhase in [.intentPersisted, .executionStarted] {
+                for committed in [false, true] {
+                    for commit in [false, true] {
+                        // Receipt 使用同代次，排除回执错绑对围栏检查的干扰。
+                        let receipt = try BoneEffectReceipt(effectID: .init("effect"), outcome: .succeeded,
+                            resultDigest: String(repeating: "a", count: 64), leaseGeneration: generation)
+                        let snapshot = try Self.recoverySnapshot(generation: generation, phase: phase,
+                            receipt: phase == .executionStarted ? receipt : nil, committed: committed)
+                        let (store, _) = try Self.setup(.beforeIntent)
+                        await store.overrideSnapshot(snapshot)
+                        do {
+                            let action = try await Self.recover(store, commit: commit)
+                            XCTAssertEqual(action, .recoveryRequired(.fencingConflict))
+                        } catch {
+                            XCTFail("Invalid fact generation reached Store mutation: \(error)")
+                        }
+                        let mutations = await store.recoveryMutationCount()
+                        XCTAssertEqual(mutations, 0)
+                    }
+                }
+            }
+        }
+    }
+
+    /// 请求自身没有有效 lease 时，两个入口均按现有上下文错误拒绝。
+    func testRecoveryEntrypointsRejectZeroCurrentGeneration() async throws {
+        for commit in [false, true] {
+            let (store, _) = try Self.setup(.beforeIntent)
+            await store.overrideSnapshot(try Self.recoverySnapshot(committed: true))
+            do {
+                _ = try await Self.recover(store, commit: commit, generation: 0)
+                XCTFail("Zero current lease accepted")
+            } catch {
+                XCTAssertEqual(error as? BoneWorkflowToolExecutionError, .invalidContext)
+            }
+            let mutations = await store.recoveryMutationCount()
+            XCTAssertEqual(mutations, 0)
+        }
+    }
+
+    /// 损坏的落盘摘要不能绕过公开构造器的校验，也不能破坏历史合法回执的读写。
+    func testPersistedReceiptRejectsInvalidDigest() throws {
+        // 只替换摘要字段，其他字段保持编码器产生的真实格式。
+        let receipt = try BoneEffectReceipt(effectID: .init("effect"), outcome: .reconciledSucceeded,
+            resultDigest: String(repeating: "a", count: 64), leaseGeneration: 1)
+        let data = try JSONEncoder().encode(receipt)
+        XCTAssertEqual(try JSONDecoder().decode(BoneEffectReceipt.self, from: data), receipt)
+        var fields = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        for digest in ["", String(repeating: "g", count: 64)] {
+            fields["resultDigest"] = digest
+            let broken = try JSONSerialization.data(withJSONObject: fields)
+            XCTAssertThrowsError(try JSONDecoder().decode(BoneEffectReceipt.self, from: broken)) { error in
+                XCTAssertEqual(error as? BoneEffectError, .invalidDigest)
+            }
+        }
+    }
+
+    /// 已提交标记不得盖过缺失或错绑回执，prepared 也不能拥有有效执行回执。
+    func testPlannerRejectsContradictoryReceiptFacts() throws {
+        for committed in [false, true] {
+            for phase: BoneEffectPhase in [.intentPersisted, .executionStarted] {
+                // 错绑身份和错绑代次保持现有独立错误分类。
+                for wrongIdentity in [false, true] {
+                    let receipt = try BoneEffectReceipt(effectID: .init(wrongIdentity ? "other" : "effect"),
+                        outcome: .succeeded, resultDigest: String(repeating: "a", count: 64),
+                        leaseGeneration: wrongIdentity ? 1 : 2)
+                    let snapshot = try Self.recoverySnapshot(phase: phase, receipt: receipt, committed: committed)
+                    XCTAssertEqual(BoneWorkflowRecoveryPlanner().plan(snapshot),
+                        .recoveryRequired(wrongIdentity ? .receiptMismatch : .fencingConflict))
+                }
+            }
+        }
+        let receipt = try BoneEffectReceipt(effectID: .init("effect"), outcome: .succeeded,
+            resultDigest: String(repeating: "a", count: 64), leaseGeneration: 1)
+        for committed in [false, true] {
+            let prepared = try Self.recoverySnapshot(phase: .intentPersisted, receipt: receipt, committed: committed)
+            XCTAssertEqual(BoneWorkflowRecoveryPlanner().plan(prepared), .recoveryRequired(.receiptMismatch))
+        }
+        for phase: BoneEffectPhase in [.intentPersisted, .executionStarted] {
+            let missing = try Self.recoverySnapshot(phase: phase, committed: true)
+            XCTAssertEqual(BoneWorkflowRecoveryPlanner().plan(missing), .recoveryRequired(.receiptMismatch))
+        }
+    }
+
+    /// 旧无 Session 事实在同代与接管代次下，两个入口仍可补交且不重复执行。
+    func testLegacyUnscopedReceiptRecoveryRemainsValidForBothEntrypoints() async throws {
+        // nil 范围和 nil Session 范围均保留旧 Workflow 的合法用法。
+        let legacyScope = try BoneWorkflowEffectRecoveryScope(runID: .init("run"),
+            stepID: .init("step"), attemptID: .init("attempt"))
+        for generation: UInt64 in [1, 2] {
+            for commit in [false, true] {
+                for scope in [nil, legacyScope] {
+                    let (store, context) = try Self.setup(.afterReceipt)
+                    _ = await Self.execute(store, context)
+                    if generation == 2 { await store.takeover() }
+                    let action = try await Self.recover(store, commit: commit, generation: generation, scope: scope)
+                    XCTAssertEqual(action, commit || generation == 2 ? .completed : .commitReceipt)
+                    let facts = await store.facts()
+                    XCTAssertEqual(facts.writes, 1)
+                    XCTAssertEqual(facts.checkpoint != nil, commit || generation == 2)
+                }
+            }
+        }
+    }
+
+    /// 精确匹配的 Session 事实可在两种代次和两个入口补交，完整回执仍可识别已完成。
+    func testSessionScopedReceiptRecoveryRemainsValid() async throws {
+        let scope = try BoneWorkflowEffectRecoveryScope(sessionID: "session", runID: .init("run"),
+            stepID: .init("step"), attemptID: .init("attempt"))
+        for generation: UInt64 in [1, 2] {
+            for committed in [false, true] {
+                for commit in [false, true] {
+                    let (store, context) = try Self.setup(.afterReceipt)
+                    _ = await Self.execute(store, context)
+                    if generation == 2 { await store.takeover() }
+                    let receipt = try BoneEffectReceipt(effectID: context.effectID, outcome: .succeeded,
+                        resultDigest: String(repeating: "a", count: 64), leaseGeneration: 1)
+                    await store.overrideSnapshot(try Self.recoverySnapshot(sessionID: "session",
+                        receipt: receipt, committed: committed))
+                    let action = try await Self.recover(store, commit: commit, generation: generation, scope: scope)
+                    XCTAssertEqual(action, committed || commit || generation == 2 ? .completed : .commitReceipt)
+                    let facts = await store.facts()
+                    XCTAssertEqual(facts.writes, 1)
+                    let mutations = await store.recoveryMutationCount()
+                    XCTAssertEqual(mutations, !committed && (commit || generation == 2) ? 1 : 0)
+                }
+            }
+        }
+    }
+
+    /// Planner 拒绝的矛盾事实经过任一入口都不得补交、接管或写入未知状态。
+    func testRecoveryEntrypointsPreserveReceiptFailureClassifications() async throws {
+        let validReceipt = try BoneEffectReceipt(effectID: .init("effect"), outcome: .succeeded,
+            resultDigest: String(repeating: "a", count: 64), leaseGeneration: 1)
+        let wrongReceipt = try BoneEffectReceipt(effectID: .init("other"), outcome: .succeeded,
+            resultDigest: String(repeating: "a", count: 64), leaseGeneration: 1)
+        let staleReceipt = try BoneEffectReceipt(effectID: .init("effect"), outcome: .succeeded,
+            resultDigest: String(repeating: "a", count: 64), leaseGeneration: 2)
+        // 已提交缺回执与 prepared 有回执都属于回执矛盾，不应降级到 outcomeUnknown。
+        let cases: [(BoneEffectRecoverySnapshot, BoneWorkflowRecoveryReason)] = [
+            (try Self.recoverySnapshot(committed: true), .receiptMismatch),
+            (try Self.recoverySnapshot(receipt: wrongReceipt, committed: true), .receiptMismatch),
+            (try Self.recoverySnapshot(receipt: staleReceipt, committed: true), .fencingConflict),
+            (try Self.recoverySnapshot(phase: .intentPersisted, receipt: validReceipt), .receiptMismatch)
+        ]
+        for (snapshot, reason) in cases {
+            for commit in [false, true] {
+                let (store, _) = try Self.setup(.beforeIntent)
+                await store.overrideSnapshot(snapshot)
+                let action = try await Self.recover(store, commit: commit)
+                XCTAssertEqual(action, .recoveryRequired(reason))
+                let mutations = await store.recoveryMutationCount()
+                XCTAssertEqual(mutations, 0)
+            }
+        }
+    }
+
     private static let definition = BoneAgentToolDefinition(id: "write", version: "1", title: "Write", summary: "In-memory recovery contract", wireName: "write", schemaVersion: 1,
         inputSchema: .object(properties: [:], required: [], additionalProperties: false),
         impact: .init(dataAccess: .public, externalTransmission: .none, stateChange: .irreversible, economic: .none, userVisible: .none, permissionChange: .none))

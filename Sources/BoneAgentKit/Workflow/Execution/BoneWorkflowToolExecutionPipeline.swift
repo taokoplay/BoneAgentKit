@@ -166,6 +166,7 @@ public struct BoneWorkflowToolExecutionPipeline: Sendable {
     /// - Parameters:
     ///   - effectID: 待提交 Receipt 的 Effect 身份。
     ///   - currentLeaseGeneration: 当前 Run 持有的 lease generation。
+    ///   - expectedScope: 带 Session 的 Intent 必须提供完整归属；仅旧无 Session 记录可省略。
     /// - Returns: 提交成功后返回 `completed`，其他 Planner 动作原样返回。
     /// - Throws: Effect Store 不可用、事实缺失或提交失败时抛出 Tool 管线错误或 Store 错误。
     public func commitRecoveredReceipt(
@@ -174,16 +175,15 @@ public struct BoneWorkflowToolExecutionPipeline: Sendable {
         expectedScope: BoneWorkflowEffectRecoveryScope? = nil
     ) async throws -> BoneWorkflowRecoveryAction {
         guard let effectStore else { throw BoneWorkflowToolExecutionError.pipelineUnavailable }
+        guard currentLeaseGeneration > 0 else { throw BoneWorkflowToolExecutionError.invalidContext }
         guard let snapshot = try await effectStore.recoverySnapshot(
             effectID: effectID,
             currentLeaseGeneration: currentLeaseGeneration
         ) else {
             throw BoneWorkflowToolExecutionError.effectStoreRejected
         }
-        if let expectedScope, !expectedScope.matches(snapshot.intent) {
-            throw BoneWorkflowToolExecutionError.identityMismatch
-        }
-        let action = recoveryPlanner.plan(snapshot)
+        let action = try validatedRecoveryAction(snapshot, effectID: effectID,
+            currentLeaseGeneration: currentLeaseGeneration, expectedScope: expectedScope)
         guard case .commitReceipt = action else { return action }
         try await effectStore.commitRecoveredReceipt(
             effectID: effectID,
@@ -193,24 +193,38 @@ public struct BoneWorkflowToolExecutionPipeline: Sendable {
         return .completed
     }
 
-    /// 重启时只解释已持久化事实，不在无 Receipt 的不确定窗口盲目重执行。
+    /// 重启时不执行 Tool。跨代时可接管尚未开始的 Intent 或补交已确认回执；写入未确认时必须重读。
+    /// - Parameters:
+    ///   - effectID: 请求恢复的原 Effect 身份。
+    ///   - currentLeaseGeneration: 当前 Run 持有的正数代次。
+    ///   - expectedScope: 带 Session 的 Intent 必须提供完整归属；仅旧无 Session 记录可省略。
+    /// - Returns: 依据持久事实判定的动作；已补交历史回执时返回 completed。
+    /// - Throws: 查询失败、身份错绑或恢复写入未确认时抛出管线错误。
     public func recoveryAction(
         effectID: BoneEffectID,
         currentLeaseGeneration: UInt64,
         expectedScope: BoneWorkflowEffectRecoveryScope? = nil
     ) async throws -> BoneWorkflowRecoveryAction {
         guard let effectStore else { throw BoneWorkflowToolExecutionError.pipelineUnavailable }
+        guard currentLeaseGeneration > 0 else { throw BoneWorkflowToolExecutionError.invalidContext }
+        // 读失败没有发起恢复写入；与下方写入后丢失确认的窗口分开映射。
+        let snapshot: BoneEffectRecoverySnapshot
         do {
-            guard let snapshot = try await effectStore.recoverySnapshot(
+            guard let stored = try await effectStore.recoverySnapshot(
                 effectID: effectID,
                 currentLeaseGeneration: currentLeaseGeneration
             ) else {
                 throw BoneWorkflowToolExecutionError.effectStoreRejected
             }
-            if let expectedScope, !expectedScope.matches(snapshot.intent) {
-                throw BoneWorkflowToolExecutionError.identityMismatch
-            }
-            let action = recoveryPlanner.plan(snapshot)
+            snapshot = stored
+        } catch let error as BoneWorkflowToolExecutionError {
+            throw error
+        } catch {
+            throw BoneWorkflowToolExecutionError.effectStoreRejected
+        }
+        let action = try validatedRecoveryAction(snapshot, effectID: effectID,
+            currentLeaseGeneration: currentLeaseGeneration, expectedScope: expectedScope)
+        do {
             switch action {
             case .execute where snapshot.intent.leaseGeneration != currentLeaseGeneration:
                 try await effectStore.resumePreparedEffect(
@@ -234,10 +248,35 @@ public struct BoneWorkflowToolExecutionPipeline: Sendable {
                 break
             }
             return action
-        } catch let error as BoneWorkflowToolExecutionError {
-            throw error
         } catch {
-            throw BoneWorkflowToolExecutionError.effectStoreRejected
+            // 接管、补交和未知标记都可能已经落盘，不能按普通拒绝继续调度。
+            throw BoneWorkflowToolExecutionError.recoveryRequired
         }
+    }
+
+    /// 校验 Host 快照与恢复请求的绑定，再解释持久化事实；两个入口共用以避免绕过。
+    /// - Parameters:
+    ///   - snapshot: Host 返回的持久化事实，尚未视为可信。
+    ///   - effectID: 请求恢复的 Effect 身份。
+    ///   - currentLeaseGeneration: 已校验为正数的当前 lease 代次。
+    ///   - expectedScope: 调用方的恢复范围；带 Session 的事实必须精确匹配 Session。
+    /// - Returns: 有效事实的恢复动作，或非法历史代次的围栏冲突。
+    /// - Throws: Effect 身份或恢复范围不匹配时抛出 identityMismatch。
+    private func validatedRecoveryAction(
+        _ snapshot: BoneEffectRecoverySnapshot,
+        effectID: BoneEffectID,
+        currentLeaseGeneration: UInt64,
+        expectedScope: BoneWorkflowEffectRecoveryScope?
+    ) throws -> BoneWorkflowRecoveryAction {
+        // matches 对 nil Session 保留旧通配契约；新 Session 事实不能借此省略归属。
+        guard snapshot.intent.id == effectID, snapshot.intent.sessionID == expectedScope?.sessionID,
+              expectedScope?.matches(snapshot.intent) != false else {
+            throw BoneWorkflowToolExecutionError.identityMismatch
+        }
+        guard snapshot.intent.leaseGeneration > 0,
+              snapshot.intent.leaseGeneration <= currentLeaseGeneration else {
+            return .recoveryRequired(.fencingConflict)
+        }
+        return recoveryPlanner.plan(snapshot)
     }
 }

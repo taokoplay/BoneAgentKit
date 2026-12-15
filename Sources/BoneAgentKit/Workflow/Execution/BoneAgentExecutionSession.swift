@@ -327,9 +327,35 @@ public struct BoneAgentExecutionSession: Codable, Equatable, Sendable {
         attention: BoneAgentExecutionAttention? = nil
     ) throws -> Self {
         guard state != next else { throw BoneAgentExecutionSessionError.invalidTransition }
-        guard Self.allowedTransitions[state, default: []].contains(next) else {
+        return try updated(state: next, attention: attention, snapshotReference: snapshotReference, leaseGeneration: leaseGeneration)
+    }
+
+    /// 在同一 revision 内应用目标状态、注意事项、快照引用和租约，返回已校验的下一版控制面。
+    /// 只更新租约或快照时保留原状态；涉及状态变化时始终检查迁移表。
+    private func updated(
+        state next: BoneAgentExecutionSessionState,
+        attention: BoneAgentExecutionAttention?,
+        snapshotReference: BoneWorkflowAgentExecutionSnapshotReference?,
+        leaseGeneration: UInt64
+    ) throws -> Self {
+        guard state == next || Self.allowedTransitions[state, default: []].contains(next) else {
             throw BoneAgentExecutionSessionError.invalidTransition
         }
+        return try nextVersion(state: next, attention: attention, snapshotReference: snapshotReference, leaseGeneration: leaseGeneration)
+    }
+
+    /// 仅供已核实历史发布边界的调和命令使用，不能通过普通迁移或旧租约提交。
+    /// - Returns: 保留原执行引用、同时推进控制版本和租约的新会话。
+    func reactivatingAfterEffectReview() throws -> Self {
+        guard state == .recoveryRequired, attention == .recovery(reason: .effectReceiptUnknown),
+              snapshotReference != nil else { throw BoneAgentExecutionSessionError.invalidTransition }
+        return try nextVersion(state: .active, attention: nil, snapshotReference: snapshotReference,
+                               leaseGeneration: Self.increment(leaseGeneration))
+    }
+
+    /// 在各入口完成迁移检查后，保留不可变身份并构造校验过的下一版控制面。
+    private func nextVersion(state next: BoneAgentExecutionSessionState, attention: BoneAgentExecutionAttention?,
+                             snapshotReference: BoneWorkflowAgentExecutionSnapshotReference?, leaseGeneration: UInt64) throws -> Self {
         let nextRevision = try Self.increment(revision)
         let updated = Self(
             schemaVersion: schemaVersion,
@@ -362,26 +388,7 @@ public struct BoneAgentExecutionSession: Codable, Equatable, Sendable {
         }
         let (nextLease, leaseOverflow) = leaseGeneration.addingReportingOverflow(1)
         guard !leaseOverflow else { throw BoneAgentExecutionSessionError.counterOverflow }
-        let updated = Self(
-            schemaVersion: schemaVersion,
-            sessionID: sessionID,
-            runID: runID,
-            conversationID: conversationID,
-            modelID: modelID,
-            bindingID: bindingID,
-            workflowIdentity: workflowIdentity,
-            workflowRevision: workflowRevision,
-            configurationDigest: configurationDigest,
-            toolCatalogDigest: toolCatalogDigest,
-            promptProfileDigest: promptProfileDigest,
-            state: state,
-            attention: attention,
-            snapshotReference: snapshotReference,
-            revision: try Self.increment(revision),
-            leaseGeneration: nextLease
-        )
-        try updated.validate()
-        return updated
+        return try updated(state: state, attention: attention, snapshotReference: snapshotReference, leaseGeneration: nextLease)
     }
 
     /// 绑定新的 Host-owned 执行快照引用。
@@ -389,31 +396,25 @@ public struct BoneAgentExecutionSession: Codable, Equatable, Sendable {
     /// - Returns: revision 加一并绑定快照引用的 Session。
     /// - Throws: 快照身份或 lease 与 Session 不匹配时抛出 Session 错误。
     public func binding(snapshot reference: BoneWorkflowAgentExecutionSnapshotReference) throws -> Self {
+        guard !Self.terminalStates.contains(state) else { throw BoneAgentExecutionSessionError.terminalState }
+        try validateNewSnapshot(reference)
+        return try updated(state: state, attention: attention, snapshotReference: reference, leaseGeneration: leaseGeneration)
+    }
+
+    /// 用当前租约的快照结束正在运行的一轮，返回可由 Host 在一次 CAS 中提交的 active 记录。
+    func finishingTurn(with reference: BoneWorkflowAgentExecutionSnapshotReference) throws -> Self {
+        guard state == .running else { throw BoneAgentExecutionSessionError.invalidTransition }
+        try validateNewSnapshot(reference)
+        return try updated(state: .active, attention: nil, snapshotReference: reference, leaseGeneration: leaseGeneration)
+    }
+
+    /// 校验新快照与当前 Run、租约的绑定，避免把接管前的旧快照当成新结果。
+    private func validateNewSnapshot(_ reference: BoneWorkflowAgentExecutionSnapshotReference) throws {
         guard reference.runID == runID,
               reference.leaseGeneration == leaseGeneration,
               leaseGeneration > 0 else {
             throw BoneAgentExecutionSessionError.leaseConflict
         }
-        let updated = Self(
-            schemaVersion: schemaVersion,
-            sessionID: sessionID,
-            runID: runID,
-            conversationID: conversationID,
-            modelID: modelID,
-            bindingID: bindingID,
-            workflowIdentity: workflowIdentity,
-            workflowRevision: workflowRevision,
-            configurationDigest: configurationDigest,
-            toolCatalogDigest: toolCatalogDigest,
-            promptProfileDigest: promptProfileDigest,
-            state: state,
-            attention: attention,
-            snapshotReference: reference,
-            revision: try Self.increment(revision),
-            leaseGeneration: leaseGeneration
-        )
-        try updated.validate()
-        return updated
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -438,13 +439,13 @@ public struct BoneAgentExecutionSession: Codable, Equatable, Sendable {
     private static let terminalStates: Set<BoneAgentExecutionSessionState> = [.failed, .recoveryRequired, .completed, .cancelled]
 
     private static let allowedTransitions: [BoneAgentExecutionSessionState: Set<BoneAgentExecutionSessionState>] = [
-        .active: [.running, .waitingForUser, .waitingForAuthorization, .waitingForReview, .waitingForExternalEvent, .paused, .recoveryRequired, .cancelled],
+        .active: [.running, .waitingForUser, .waitingForAuthorization, .waitingForReview, .waitingForExternalEvent, .paused, .recoveryRequired, .completed, .cancelled],
         .running: [.active, .waitingForUser, .waitingForAuthorization, .waitingForReview, .waitingForExternalEvent, .paused, .failed, .recoveryRequired, .completed, .cancelled],
         .waitingForUser: [.active, .running, .paused, .failed, .recoveryRequired, .cancelled],
         .waitingForAuthorization: [.active, .running, .paused, .failed, .recoveryRequired, .cancelled],
         .waitingForReview: [.active, .running, .paused, .failed, .recoveryRequired, .cancelled],
         .waitingForExternalEvent: [.active, .running, .paused, .failed, .recoveryRequired, .cancelled],
-        .paused: [.active, .running, .failed, .recoveryRequired, .cancelled],
+        .paused: [.active, .failed, .recoveryRequired, .cancelled],
         .failed: [],
         .recoveryRequired: [],
         .completed: [],

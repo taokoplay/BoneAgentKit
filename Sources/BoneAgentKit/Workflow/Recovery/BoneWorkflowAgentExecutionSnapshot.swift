@@ -59,6 +59,23 @@ public struct BoneWorkflowAgentExecutionSnapshotReference: Codable, Equatable, S
         self.checkpointRevision = checkpointRevision
         self.leaseGeneration = leaseGeneration
     }
+
+    /// 从存档还原引用；和直接创建一样拒绝非法标识、零版本及零代次。
+    /// - Parameter decoder: 宿主保存的快照引用解码器。
+    public init(from decoder: any Decoder) throws {
+        // 使用合成编码器相同的字段名，保留已有存档格式。
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(referenceID: fields.decode(String.self, forKey: .referenceID),
+                      schemaVersion: fields.decode(UInt64.self, forKey: .schemaVersion),
+                      runID: fields.decode(BoneRunID.self, forKey: .runID),
+                      stepID: fields.decode(BoneStepID.self, forKey: .stepID),
+                      attemptID: fields.decode(BoneAttemptID.self, forKey: .attemptID),
+                      conversationRevision: fields.decode(UInt64.self, forKey: .conversationRevision),
+                      contextRevision: fields.decode(UInt64.self, forKey: .contextRevision),
+                      effectLedgerRevision: fields.decode(UInt64.self, forKey: .effectLedgerRevision),
+                      checkpointRevision: fields.decode(UInt64.self, forKey: .checkpointRevision),
+                      leaseGeneration: fields.decode(UInt64.self, forKey: .leaseGeneration))
+    }
 }
 
 /// Agent Workflow 的 Host-owned 执行快照。
@@ -91,6 +108,16 @@ public struct BoneWorkflowAgentExecutionSnapshot: Codable, Equatable, Sendable {
         self.reference = reference
         self.privateConversationState = privateConversationState
         self.contextHistoryReference = contextHistoryReference
+    }
+
+    /// 从宿主存档恢复快照，拒绝空正文和超过私有状态上限的正文。
+    /// - Parameter decoder: 仅用于受保护私有快照的解码器。
+    public init(from decoder: any Decoder) throws {
+        // 历史快照可以没有 Context 引用，正文和完整身份不可省略。
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(reference: fields.decode(BoneWorkflowAgentExecutionSnapshotReference.self, forKey: .reference),
+                      privateConversationState: fields.decode(Data.self, forKey: .privateConversationState),
+                      contextHistoryReference: fields.decodeIfPresent(BoneContextHistoryReference.self, forKey: .contextHistoryReference))
     }
 }
 

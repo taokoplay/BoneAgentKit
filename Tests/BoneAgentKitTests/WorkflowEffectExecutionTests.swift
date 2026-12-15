@@ -123,7 +123,9 @@ final class WorkflowEffectExecutionTests: XCTestCase {
                   resourceRevision: 1, authorizationNonce: "nonce", nowUptime: 1, leaseGeneration: 1,
                   recoveryStrategy: strategy, idempotencyKey: nil)
     }
-    private func run(_ mode: EffectMode, legacy: Bool = false, readOnly: Bool = false) async throws -> (Error?, EffectFixture, EffectEngine) {
+    private func run(_ mode: EffectMode, legacy: Bool = false, readOnly: Bool = false,
+                     progressSink: BoneAgentProgressSink = .init(),
+                     contextProvider: BoneWorkflowToolExecutionContextProvider? = nil) async throws -> (Error?, EffectFixture, EffectEngine) {
         let fixture = EffectFixture(mode)
         let engine = try EffectEngine(legacy: legacy, readOnly: readOnly)
         let agent = BoneAgent(inferenceEngine: engine,
@@ -132,13 +134,42 @@ final class WorkflowEffectExecutionTests: XCTestCase {
             configuration: try .init(maximumSteps: 3, toolFailureStrategy: .collectAll,
                 toolImpactPolicy: .init(maximumAllowed: EffectWriteTool.definition.impact!),
                 toolExecutionPipeline: .init(effectStore: fixture),
-                toolExecutionContextProvider: { call, _ in try Self.makeContext(call) }),
-            eventSink: .init { await fixture.observe($0) })
+                toolExecutionContextProvider: contextProvider ?? { call, _ in try Self.makeContext(call) }),
+            eventSink: .init { await fixture.observe($0) }, progressSink: progressSink)
         let task = Task { () -> Error? in
             do { _ = try await agent.run(modelID: "fixture", messages: [.init(role: .user, content: "test")]); return nil }
             catch { return error }
         }
         return await (task.value, fixture, engine)
+    }
+
+    /// 宿主拒绝准备阶段时，collectAll 不能伪造普通工具失败并发起下一轮推理。
+    func testCollectAllStopsWhenPreparationSinkFails() async throws {
+        // 故障发生在预留工具预算和签发授权之前。
+        let sink = BoneAgentProgressSink { progress in
+            if case .toolExecutionPrepared = progress { throw EffectFault.injected }
+        }
+        let (error, fixture, engine) = try await run(.succeed, progressSink: sink)
+        let calls = await engine.calls()
+        let observed = await fixture.observations()
+        XCTAssertEqual(error as? BoneAgentError, .toolExecutionFailed)
+        XCTAssertEqual(calls, 1)
+        XCTAssertEqual(observed.0, 0)
+        XCTAssertFalse(observed.1.contains(.toolCallStarted))
+    }
+
+    /// 宿主的上下文错误即使与普通工具失败同名，也必须中止单次和批量调用。
+    func testHostContextFailureCannotBeCollectedAsToolResult() async throws {
+        for legacy in [false, true] {
+            let (error, fixture, engine) = try await run(.succeed, legacy: legacy, contextProvider: { _, _ in
+                throw BoneAgentError.toolExecutionFailed
+            })
+            let calls = await engine.calls()
+            let observed = await fixture.observations()
+            XCTAssertEqual(error as? BoneAgentError, .toolExecutionFailed)
+            XCTAssertEqual(calls, 1)
+            XCTAssertEqual(observed.0, 0)
+        }
     }
 
     func testWorkflowWrapperPreservesRecoveryAfterRealEffectPipelineFailure() async throws {

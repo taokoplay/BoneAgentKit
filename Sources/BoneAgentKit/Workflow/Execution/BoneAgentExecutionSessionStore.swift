@@ -126,15 +126,9 @@ public actor BoneInMemoryAgentExecutionSessionStore: BoneAgentExecutionSessionSt
         let (nextRevision, overflow) = expectedRevision.addingReportingOverflow(1)
         guard !overflow, session.revision == nextRevision else { throw BoneAgentExecutionSessionError.revisionConflict }
         guard session.leaseGeneration == leaseGeneration else { throw BoneAgentExecutionSessionError.leaseConflict }
-        guard session.runID == current.runID,
-              session.conversationID == current.conversationID,
-              session.modelID == current.modelID,
-              session.bindingID == current.bindingID,
-              session.workflowIdentity == current.workflowIdentity,
-              session.workflowRevision == current.workflowRevision,
-              session.configurationDigest == current.configurationDigest,
-              session.toolCatalogDigest == current.toolCatalogDigest,
-              session.promptProfileDigest == current.promptProfileDigest else {
+        // 版本相邻不代表前驱合法。普通提交只能改变状态和 Attention，不能替换快照或解除恢复锁。
+        let expected = try current.transitioned(to: session.state, attention: session.attention)
+        guard session == expected else {
             throw BoneAgentExecutionSessionError.identityMismatch
         }
         sessions[session.sessionID] = session

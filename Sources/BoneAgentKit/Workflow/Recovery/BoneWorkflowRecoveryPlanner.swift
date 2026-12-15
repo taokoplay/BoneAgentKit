@@ -40,7 +40,8 @@ public struct BoneWorkflowRecoveryPlanner: Sendable {
     public init() {}
 
     public func plan(_ snapshot: BoneEffectRecoverySnapshot) -> BoneWorkflowRecoveryAction {
-        if snapshot.stepCommitted { return .completed }
+        guard snapshot.intent.leaseGeneration > 0 else { return .recoveryRequired(.fencingConflict) }
+        // 已提交标记不能覆盖回执错绑；必须先验证事实之间的一致性。
         if let receipt = snapshot.receipt {
             guard receipt.effectID == snapshot.intent.id else {
                 return .recoveryRequired(.receiptMismatch)
@@ -48,8 +49,12 @@ public struct BoneWorkflowRecoveryPlanner: Sendable {
             guard receipt.leaseGeneration == snapshot.intent.leaseGeneration else {
                 return .recoveryRequired(.fencingConflict)
             }
-            return .commitReceipt
+            guard snapshot.intent.phase == .executionStarted else {
+                return .recoveryRequired(.receiptMismatch)
+            }
+            return snapshot.stepCommitted ? .completed : .commitReceipt
         }
+        if snapshot.stepCommitted { return .recoveryRequired(.receiptMismatch) }
         if snapshot.intent.phase == .intentPersisted {
             return snapshot.cancellationPersisted ? .cancelWithoutExecution : .execute
         }

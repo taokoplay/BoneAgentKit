@@ -126,6 +126,15 @@ public struct BoneWorkflowWorkReconciliationContractSuite: Sendable {
         // Deterministic cross-target stale CAS probe, in addition to scheduler-dependent overlap.
         let stale = winner == expectedA ? b : a
         try await reject(stale, error: .revisionConflict, state: winner, store: store)
+        // 换租约先赢时，原对账请求只走了冲突路径。用新租约完成一次对账并回读，
+        // 确保无论调度顺序如何，都能发现返回成功却未保存对账结果的 Store。
+        if scenario == .concurrentLease, winner == expectedB {
+            let retry = try request(winner, outcome: .knownFailure, unitID: "a", page: 0)
+            let reconciled = try await store.reconcile(retry)
+            try require(reconciled == winner.reconciling(retry))
+            let persisted = try await store.load(runID: id)
+            try require(persisted == reconciled)
+        }
     }
     private func probePhases(store: any BoneWorkflowWorkReconciliationStore) async throws {
         let id = try BoneRunID("phase-run")

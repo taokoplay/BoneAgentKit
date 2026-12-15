@@ -310,6 +310,15 @@ SDK 当前只提供快照模型、引用校验和 Store 协议，不提供默认
 
 策略包括 naturallyIdempotent、idempotencyKeyRequired、reconcilable、compensatable、nonRecoverableRequiresUserDecision。副作用可能成功但 Receipt/Checkpoint 尚未写入的窗口必须先 reconcile，不能盲目重跑。无法查询的外部系统进入 `outcomeUnknown / recoveryRequired`；Kit 不保证 exactly-once。
 
+### 回执丢失与跨代对账
+
+1. 用原 `effectID` 和当前有效租约读取事实。`recoveryAction` 和 `commitRecoveredReceipt` 都核对返回的 Effect ID；若 Intent 带 Session，必须传完整 `expectedScope`，省略范围或只传 Run、Step 和 Attempt 均返回 `identityMismatch`。旧无 Session 记录仍可省略范围。原执行代次必须为正且不晚于当前代次。
+2. `executionStarted` 后没有回执时，不从租约过期、查无记录、超时或调用方推测得出成功或失败。收到 `reconcile` 或 `reconcileBeforeCompensation` 后，Host 在控制库事务外按原身份查询可信业务系统，核实调用、参数、结果和授权。不能确认时保持待对账，不重放，也不自动补偿。
+3. 有确切证据时，Host 用 `recordRecoveredReceipt` 补录对账结果。回执的 `leaseGeneration` 与 `expectedExecutionLeaseGeneration` 使用原执行代次，`currentLeaseGeneration` 使用当前持有代次。写入事务必须重新核对所有者、有效期、代次及原调用；查询期间失去租约就停止。不能只信任调用者传入的摘要。
+4. 用 `commitRecoveredReceipt` 补交已确认回执，或让 `recoveryAction` 自动补交跨代回执。Host 在同一事务内提交业务 checkpoint 与 committed 标记。`recoveryAction` 的接管、补交或未知标记写入未确认时抛出 `recoveryRequired`；显式补交仍可抛出原 Store 错误。两条路径都必须先重读，不能将抛错当作已回滚。
+
+`stepCommitted` 不能单独证明完成。缺失或错绑回执、尚未执行却有回执会要求恢复；回执代次不符属于围栏冲突。落盘回执的结果摘要按构造器规则校验，格式合法不等于来源可信。Host 不能在仍需恢复时只保留提交标志而丢弃回执。
+
 cancel 意图必须先持久化。执行前可以取消；进入不可取消副作用提交区后必须完成 Receipt 或对账。App 被系统终止不会自动后台永久运行，下次启动 acquireLease 后恢复。
 
 ## 未知副作用与授权终止的错误处理
@@ -372,7 +381,7 @@ Step Controller 在提交前统一检查公共状态迁移表。pending/ready/pa
 | Effect | `outcomeUnknown` | 按原 Effect identity 查询外部事实并完成对账 |
 | Step | `commitUncertain` | 重读原 checkpoint 与 revision，禁止旧 Controller 继续写入 |
 | Agent | `toolRecoveryRequired` | 停止后继模型和 Tool，等待 Effect 或提交边界调和 |
-| Session | `recoveryRequired` | 展示 Attention，完成 Host 调和后重新创建协调器 |
+| Session | `recoveryRequired` | 展示 Attention，核实业务事实；仅符合下述条件时显式重新启用，重建协调器不会解锁 |
 | Session | `persistenceOutcomeUnknown` | 独立连接重读持久化事实，不自动重试 |
 
 `BoneAgentExecutionSession` 是长期 Agent 执行的控制面记录。它把 Run、Conversation、Workflow 版本、Agent 配置、Tool Catalog、Prompt Profile 和私有快照引用绑定在一起，并通过 `revision` 与 `leaseGeneration` 保护并发接管。它不保存消息正文、Tool 参数、Tool 结果、Provider continuation 或文件正文。
@@ -384,7 +393,7 @@ Step Controller 在提交前统一检查公共状态迁移表。pending/ready/pa
 - `BoneAgentExecutionSessionBinding` 固定 Workflow revision、Agent 配置摘要、Tool Catalog 摘要和 Prompt Profile 摘要。
 - `BoneAgent` 继续负责模型请求、Tool Schema 校验和 Conversation continuation 恢复。
 
-典型流程是先创建空 Conversation 和 active Session，再调用 `start` 保存初始私有快照。每次继续执行时，协调器会读取 Session、验证配置摘要和快照引用，取得新 lease，调用 `restoreConversation`，成功完成一轮后生成新的私有快照，并通过同一 Host 提交边界保存新的 Session 引用。模型请求前的任一校验失败都会进入 `recoveryRequired`，不会发起模型调用。
+典型流程是先创建空 Conversation 和 active Session，再调用 `start` 保存初始私有快照。每次继续执行时，协调器会读取 Session、验证配置摘要和快照引用，取得新 lease，调用 `restoreConversation`，成功完成一轮后生成新的私有快照，并通过同一 Host 提交边界保存新的 Session 引用。模型请求前校验失败不会发起推理。已识别的配置漂移、快照缺失等路径会尝试进入 `recoveryRequired`；宿主认证失败等读取错误会直接抛出，不能假设恢复锁已经落盘。
 
 ### Effect 归属与执行作用域
 
@@ -393,6 +402,8 @@ Step Controller 在提交前统一检查公共状态迁移表。pending/ready/pa
 `BoneEffectIntent` 会保存可选的 `sessionID`。Session 恢复通过 `BoneWorkflowEffectRecoveryScope` 同时校验 Session、Run、Step 和 Attempt，跨 Run 或跨 Session 的 Effect 不能通过当前 Session 恢复，也不能绕过 Receipt 提交边界。旧 lease 的 Effect 事实不能直接执行，必须经当前 lease 的原子接管或已确认 Receipt 提交入口处理。旧 Workflow 仍可使用没有 Session scope 的 Context，兼容路径的恢复调用应显式省略 Session 预期范围。
 
 Scope 校验只增加本地字段比较和持久化前的一次拒绝分支，不增加模型请求、Tool 执行或外部查询次数。
+
+`coordinator.recoverEffect` 返回 `reconcile`、`reconcileBeforeCompensation` 或 `recoveryRequired` 时，Session 已进入 `recoveryRequired`。返回的是锁定后的控制代次，不一定等于 Intent 的原执行代次。重复审查不会再接管。单笔 Effect 补交完成不自动解锁 Session；Host 必须调和会话和快照，不能靠新建协调器绕过已持久化的恢复态。
 
 ```swift
 let started = try await coordinator.start(
@@ -407,10 +418,27 @@ let result = try await coordinator.run(
 )
 ```
 
-`pause`、`waitForUser`、`waitForAuthorization`、`resume` 和 `complete` 是显式控制入口。Host 应依据 Session 的 `state` 和 `attention` 展示 UI，不应解析异常文本推断操作。
+`run` 只接受 `active`。`pause` 后须先显式 `resume`，误调度返回 `sessionNotRunnable`，不申请新租约、不调用模型。Host 在业务结果已提交后对 `active` 调用 `complete`；`completed` 和 `cancelled` 均不可恢复。Host 应依据 Session 的 `state` 和 `attention` 展示 UI，不应解析异常文本推断操作。
 
-联合提交返回确定性能力缺失时，协调器会保留原错误。提交结果未知时，协调器返回 `persistenceOutcomeUnknown`，不自动重试，也不根据旧 Session 继续下一轮。Host 必须重新读取 Session、快照和相关副作用账本，完成对账后再创建新的协调器实例。
+每轮成功后，协调器把 `running → active` 与新快照放在同一次联合 CAS 中，控制面 revision 只增加一次。若回执丢失，落盘结果可能是 `running` 和旧快照，也可能是 `active` 和新快照。先核实快照、会话版本与副作用事实，不能把 `active` 当作重发原请求的许可。对于旧版遗留的 `running` 记录，不会擅自推断已完成或自动重放。
+
+联合提交返回确定性能力缺失时，协调器会保留原错误。联合提交结果未知时，协调器返回 `persistenceOutcomeUnknown`，此实例仍允许 `load`，但会拒绝为该 Session 获取新租约（`sessionNotRunnable`）。这一保护仅在当前实例内生效，不是跨进程去重。Host 必须重新读取 Session、快照和相关副作用账本，完成对账后再创建新的协调器实例。
 
 `Session Store.commit` 的联合提交语义至少要覆盖 Session 和私有 Snapshot reference。若 Step checkpoint 由另一个 Store 管理，Host 必须用同一事务或可验证的提交后调和把 Session、Step checkpoint 和私有 Snapshot 绑定到同一个 revision 与 lease generation。单独提交 Session 不能证明长期恢复边界已经完整落盘。
 
+### 历史回执调和后重新启用
+
+只有**已完整发布的非初始轮次**，紧接着因复查历史 Effect 取得一次新租约、进入 `recoveryRequired(.effectReceiptUnknown)` 时，才适用此入口。若工具执行中断，最后的快照可能没有这一轮调用和结果。即使查到外部写入成功，也不能拿旧快照继续。配置漂移、等待授权、取消、终态、其他恢复原因及缺少原始发布记录的存档都不能套用该流程。
+
+1. 在正常联合提交时，Host 保留原始 `active` 版本、Step、不可变私有快照和关联业务记录。不要从锁定后的记录倒推一次成功发布。
+2. Host 审核完整的业务账本，包括触发锁定的 Effect、同作用域的其他操作、请求和取消状态，保留版本化的审核依据。查无、漏项、仍在执行、存在晚到写入风险或结果无法对应原快照时保持锁定。
+3. 显式调用 `coordinator.reactivate(after: published, checkpoint: step, effects: facts, businessRevision: reviewedVersion)`。SDK 核对从发布到锁定的完整状态变化、Step、快照和实际可恢复的 Conversation。每个 Effect 必须作用域一致，原执行代次不晚于快照，身份及调用不重复，回执已提交且为成功或对账成功。SDK 无法从数组本身证明完整性。
+4. 仅实现 `BoneAgentExecutionSessionReconciliationStore` 的宿主可以提交。`commitReactivation` 必须在同一事务中验证审核权限、当前锁定版本和租约、原发布边界及正文、完整业务事实和审核版本，阻止旧执行者写入，消费审核并写入唯一的新 Session。没有能力的 Store 返回 `persistenceCapabilityUnavailable`，不会退回普通提交。不要记录调和命令，它包含私有快照。
+
+成功时只清除 Attention、将 Session 改为 `active` 并将控制面版本和租约各推进一次。原快照、Step 和 Effect 的历史代次不变，不发模型请求、不执行工具、不重发原输入。新输入要单独投递。只有确定未写入时，新接口才可用 `BoneAgentExecutionSessionCoordinatorError.recoveryRequired` 拒绝不完整证据。提交确认丢失或返回版本不符时，按 `persistenceOutcomeUnknown` 独立重读和对账；原实例禁止重新接管。
+
+[SQLiteWorkflowHost](../Examples/SQLiteWorkflowHost/README.md) 展示了按业务请求 ID 对账的离线做法：在模型调用前，将在途记录和 `running` 一并提交；成功后将完成回执、Step、Snapshot 和 `active` 一并提交。重投命中在途记录时停止，命中完成回执时检查对应快照，不再调用模型。相同文本可用于不同业务 ID，同一个 ID 不能换输入。另一个独立实验用两份 SQLite 文件和逻辑时钟验证 Effect 在业务写入前后退出、租约过期竞争、原执行代次补录与重复补交，不替代真实远端副作用验收。
+
 快照正文必须由 Host 加密并认证，Provider continuation 与 Tool 结果只能保存在私有快照或受控密文存储中。文件、PDF、Office、OCR、压缩包和二进制资源应保存已有资源引用、版本和游标，不把大正文复制进 Session JSON。`BoneInMemoryAgentExecutionSessionStore` 只用于 SDK 合同测试，不能证明数据库、跨进程或重启恢复能力。
+
+[会话保护和换钥示例](../Examples/SQLiteWorkflowHost/README.md#会话保护和换钥) 将密钥放在 Session 库外，用 AES-GCM 保护每行的值。换钥时拒绝在途请求，在一次写事务内重新加密全部记录，旧连接必须重新取得有效凭据。确认丢失后保留新旧密钥并独立核对，不据此重发原输入。示例不自动迁移明文，不提供生产密钥托管或整库防回退。SDK 的公开存储协议和普通 `Agent.run` 路径不变。

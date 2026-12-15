@@ -95,7 +95,7 @@ public struct BoneAgentEffectRecoveryDecision: Codable, Equatable, Sendable {
     /// - Parameters:
     ///   - effectID: 待审查的副作用身份。
     ///   - action: Recovery Planner 基于持久化事实给出的动作。
-    ///   - leaseGeneration: 审查时读取的当前 Session lease generation。
+    ///   - leaseGeneration: 审查结束时所用的 Session 代次；写入恢复态时为接管后的代次。
     public init(
         effectID: BoneEffectID,
         action: BoneWorkflowRecoveryAction,
@@ -116,6 +116,8 @@ public actor BoneAgentExecutionSessionCoordinator {
     private let sessionStore: any BoneAgentExecutionSessionStore
     private let snapshotStore: any BoneWorkflowAgentExecutionSnapshotStore
     private let binding: BoneAgentExecutionSessionBinding
+    /// 快照或重新启用提交在途、回执未知的会话，避免 actor 重入期间再次调度。
+    private var unconfirmedPublications: Set<String> = []
 
     /// 创建恢复协调器。
     /// - Parameters:
@@ -160,7 +162,7 @@ public actor BoneAgentExecutionSessionCoordinator {
         guard opened == session else {
             throw BoneAgentExecutionSessionCoordinatorError.sessionNotRunnable
         }
-        let leased = try await sessionStore.acquireLease(sessionID: session.sessionID, expectedRevision: opened.revision)
+        let leased = try await acquireLease(opened)
         let snapshot = try await makeSnapshot(
             conversation: conversation,
             runID: leased.runID,
@@ -179,7 +181,7 @@ public actor BoneAgentExecutionSessionCoordinator {
         )
     }
 
-    /// 恢复一个已持久化 Conversation，并执行一轮新的用户输入。
+    /// 为 active Session 恢复已持久化的 Conversation 并执行一轮输入。暂停后须先显式调用 resume。
     /// - Parameters:
     ///   - sessionID: 要恢复的长期 Session 标识。
     ///   - userMessage: 本轮发送给模型的用户消息。
@@ -193,15 +195,14 @@ public actor BoneAgentExecutionSessionCoordinator {
     ) async throws -> BoneAgentRunResult {
         let loaded = try await sessionStore.load(sessionID: sessionID)
         try loaded.validate()
+        // 暂停、等待和终态都不能因一次误调度而接管租约或触发配置漂移写入。
+        guard loaded.state == .active else { throw BoneAgentExecutionSessionCoordinatorError.sessionNotRunnable }
         do {
             try binding.validate(loaded)
         } catch let error as BoneAgentExecutionSessionCoordinatorError where error == .configurationDrift {
             let leased = try await acquireLease(loaded)
             try await enterRecovery(leased, reason: .configurationDrift)
             throw error
-        }
-        guard loaded.state == .active || loaded.state == .paused else {
-            throw BoneAgentExecutionSessionCoordinatorError.sessionNotRunnable
         }
         guard !userMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               userMessage.utf8.count <= BoneAgentConversation.maximumUserMessageBytes else {
@@ -250,7 +251,7 @@ public actor BoneAgentExecutionSessionCoordinator {
                 : BoneAgentExecutionSessionCoordinatorError.providerContinuationInvalid
         }
 
-        let running = try transitionToRunning(leased)
+        let running = try leased.transitioned(to: .running)
         let runningSession = try await commit(running, expectedRevision: leased.revision, leaseGeneration: leased.leaseGeneration)
         let executionScope = try BoneWorkflowExecutionScope(
             sessionID: runningSession.sessionID,
@@ -297,15 +298,14 @@ public actor BoneAgentExecutionSessionCoordinator {
             checkpointRevision: try increment(previousReference.checkpointRevision),
             leaseGeneration: runningSession.leaseGeneration
         )
-        let sessionWithSnapshot = try runningSession.binding(snapshot: snapshot.reference)
-        let committedWithSnapshot = try await commit(
-            sessionWithSnapshot,
+        // 同一提交发布可继续的状态和新快照，避免回执丢失时留下带新答案的 running 记录。
+        let active = try runningSession.finishingTurn(with: snapshot.reference)
+        _ = try await commit(
+            active,
             snapshot: snapshot,
             expectedRevision: runningSession.revision,
             leaseGeneration: runningSession.leaseGeneration
         )
-        let active = try committedWithSnapshot.transitioned(to: .active)
-        _ = try await commit(active, expectedRevision: committedWithSnapshot.revision, leaseGeneration: committedWithSnapshot.leaseGeneration)
         return result
     }
 
@@ -455,7 +455,8 @@ public actor BoneAgentExecutionSessionCoordinator {
     ///
     /// 该方法不会执行 Tool。`execute` 只表示 Intent 已持久化且可以由 Host 使用同一
     /// Effect identity 进入执行管线，`commitReceipt` 表示已确认的 Receipt 可以提交，
-    /// `recoveryRequired` 表示必须由 Host 对账或人工决定后才能继续。
+    /// `reconcile`、`reconcileBeforeCompensation` 和 `recoveryRequired` 都会锁定会话，
+    /// 由 Host 按原执行身份对账或人工决定，不能把新的控制代次当作原执行代次。
     /// - Parameters:
     ///   - sessionID: Effect 所属的 Agent Session 标识。
     ///   - effectID: 待恢复的 Effect 身份。
@@ -469,7 +470,7 @@ public actor BoneAgentExecutionSessionCoordinator {
     ) async throws -> BoneAgentEffectRecoveryDecision {
         let session = try await sessionStore.load(sessionID: sessionID)
         try validate(session: session)
-        guard session.state != .completed, session.state != .cancelled else {
+        guard !unconfirmedPublications.contains(sessionID), session.state != .completed, session.state != .cancelled else {
             throw BoneAgentExecutionSessionCoordinatorError.sessionNotRunnable
         }
         guard let reference = session.snapshotReference else {
@@ -520,15 +521,80 @@ public actor BoneAgentExecutionSessionCoordinator {
         } else {
             resolvedAction = action
         }
-        if case let .recoveryRequired(reason) = resolvedAction {
+        // 两种对账动作都意味着执行结果尚未确认。保留具体动作供 Host 路由，但禁止下一轮推理。
+        let recoveryReason: BoneAgentExecutionRecoveryReason?
+        switch resolvedAction {
+        case .reconcile, .reconcileBeforeCompensation:
+            recoveryReason = .effectReceiptUnknown
+        case let .recoveryRequired(reason):
+            recoveryReason = mapRecoveryReason(reason)
+        case .execute, .reexecuteWithSameIdentity, .cancelWithoutExecution, .commitReceipt, .completed:
+            recoveryReason = nil
+        }
+        // 只有首次锁定需要接管；重复审查返回同一持久代次。
+        let generation: UInt64
+        if let recoveryReason {
             let leased = try await acquireLeaseIfNeeded(session)
-            try await enterRecovery(leased, reason: mapRecoveryReason(reason))
+            try await enterRecovery(leased, reason: recoveryReason)
+            generation = leased.leaseGeneration
+        } else {
+            generation = session.leaseGeneration
         }
         return BoneAgentEffectRecoveryDecision(
             effectID: effectID,
             action: resolvedAction,
-            leaseGeneration: session.leaseGeneration
+            leaseGeneration: generation
         )
+    }
+
+    /// 显式重新启用在已发布轮次后、因历史 Effect 审查而锁定的会话，不执行任何模型或工具。
+    /// - Parameters:
+    ///   - published: 宿主保留的最近一次联合发布的 active Session。
+    ///   - checkpoint: 同一发布边界的 Step，不允许取消、等待或终态。
+    ///   - effects: 宿主已完整核实的有序业务账本，必须包含触发锁定的操作。
+    ///   - businessRevision: 本次核实的宿主业务版本，提交时必须仍然有效。
+    /// - Returns: 已确认重新启用的控制面；下一次执行仍须单独提交新输入。
+    /// - Throws: 证据不足、Store 无能力、版本冲突或提交结果不明时抛出错误，不自动重试。
+    public func reactivate(after published: BoneAgentExecutionSession, checkpoint: BoneWorkflowAgentStepCheckpoint,
+                           effects: [BoneEffectRecoverySnapshot], businessRevision: UInt64) async throws -> BoneAgentExecutionSession {
+        guard let store = sessionStore as? any BoneAgentExecutionSessionReconciliationStore else {
+            throw BoneAgentExecutionSessionCoordinatorError.persistenceCapabilityUnavailable
+        }
+        try validate(session: published)
+        // 在读取私有正文前排除已消费的旧命令，以及与当次发布无关的锁定。
+        let locked = try await load(sessionID: published.sessionID)
+        guard !unconfirmedPublications.contains(published.sessionID) else {
+            throw BoneAgentExecutionSessionCoordinatorError.sessionNotRunnable
+        }
+        guard locked.state == .recoveryRequired else {
+            throw BoneAgentExecutionSessionCoordinatorError.revisionConflict
+        }
+        guard locked.sessionID == published.sessionID, let reference = locked.snapshotReference,
+              reference == published.snapshotReference else { throw BoneAgentExecutionSessionCoordinatorError.snapshotBindingMismatch }
+        let snapshot: BoneWorkflowAgentExecutionSnapshot
+        do { snapshot = try await snapshotStore.load(reference: reference) }
+        catch BoneWorkflowAgentExecutionSnapshotError.missingSnapshot {
+            throw BoneAgentExecutionSessionCoordinatorError.missingSnapshot
+        }
+        let command = try BoneAgentExecutionSessionReconciliation(published: published, locked: locked,
+            snapshot: snapshot, checkpoint: checkpoint, effects: effects, businessRevision: businessRevision)
+        // 仅验证原快照能由当前 Agent 恢复。私有正文与业务事实由 Store 在写锁内再次比对。
+        do {
+            let conversation = try await agent.restoreConversation(privateState: snapshot.privateConversationState,
+                modelID: locked.modelID, bindingID: locked.bindingID, expectedID: locked.conversationID,
+                expectedRevision: reference.conversationRevision)
+            guard await conversation.contextRevision == reference.contextRevision else {
+                throw BoneAgentExecutionSessionCoordinatorError.snapshotBindingMismatch
+            }
+        } catch let error as BoneAgentConversationError {
+            throw error == .toolsChanged || error == .bindingMismatch
+                ? BoneAgentExecutionSessionCoordinatorError.configurationDrift
+                : BoneAgentExecutionSessionCoordinatorError.providerContinuationInvalid
+        }
+        try Task.checkCancellation()
+        return try await publish(command.reactivatedSession, isReactivation: true) {
+            try await store.commitReactivation(command)
+        }
     }
 
     private func validate(session: BoneAgentExecutionSession) throws {
@@ -554,19 +620,14 @@ public actor BoneAgentExecutionSessionCoordinator {
     /// - Returns: 已取得下一代 lease 的 Session。
     /// - Throws: revision 或 lease 冲突、终态拒绝或持久化结果未知时抛出协调器错误。
     private func acquireLease(_ session: BoneAgentExecutionSession) async throws -> BoneAgentExecutionSession {
+        // 未确认时只允许读取事实；宿主完成对账后应使用新的协调器。
+        guard !unconfirmedPublications.contains(session.sessionID) else {
+            throw BoneAgentExecutionSessionCoordinatorError.sessionNotRunnable
+        }
         do {
             return try await sessionStore.acquireLease(sessionID: session.sessionID, expectedRevision: session.revision)
         } catch {
             throw mapStoreError(error)
-        }
-    }
-
-    private func transitionToRunning(_ session: BoneAgentExecutionSession) throws -> BoneAgentExecutionSession {
-        switch session.state {
-        case .active, .paused:
-            return try session.transitioned(to: .running)
-        default:
-            throw BoneAgentExecutionSessionCoordinatorError.sessionNotRunnable
         }
     }
 
@@ -610,15 +671,39 @@ public actor BoneAgentExecutionSessionCoordinator {
         expectedRevision: UInt64,
         leaseGeneration: UInt64
     ) async throws -> BoneAgentExecutionSession {
+        if snapshot != nil {
+            return try await publish(session) {
+                try await sessionStore.commit(session, snapshot: snapshot, expectedRevision: expectedRevision,
+                                              leaseGeneration: leaseGeneration)
+            }
+        }
         do {
-            return try await sessionStore.commit(
-                session,
-                snapshot: snapshot,
-                expectedRevision: expectedRevision,
-                leaseGeneration: leaseGeneration
-            )
+            return try await sessionStore.commit(session, snapshot: nil, expectedRevision: expectedRevision,
+                                                 leaseGeneration: leaseGeneration)
+        } catch { throw mapStoreError(error) }
+    }
+
+    /// 在宿主可能已公开 active、调用者尚未得到确认的窗口内阻止再次调度。
+    /// - Parameters: expected 是唯一可接受的返回值；isReactivation 仅给调和协议启用明确拒绝语义；operation 只执行一次。
+    /// - Returns: 经完整比对的持久化控制面，结果未知时保留本实例的围栏。
+    private func publish(_ expected: BoneAgentExecutionSession, isReactivation: Bool = false,
+                         operation: () async throws -> BoneAgentExecutionSession) async throws -> BoneAgentExecutionSession {
+        guard unconfirmedPublications.insert(expected.sessionID).inserted else {
+            throw BoneAgentExecutionSessionCoordinatorError.sessionNotRunnable
+        }
+        do {
+            let confirmed = try await operation()
+            guard confirmed == expected else { throw BoneAgentExecutionSessionCoordinatorError.persistenceOutcomeUnknown }
+            unconfirmedPublications.remove(expected.sessionID)
+            return confirmed
         } catch {
-            throw mapStoreError(error)
+            // 调和协议允许宿主在没有写入时明确拒绝不完整的业务证据。
+            let failure = isReactivation && (error as? BoneAgentExecutionSessionCoordinatorError) == .recoveryRequired
+                ? BoneAgentExecutionSessionCoordinatorError.recoveryRequired : mapStoreError(error)
+            if failure != .persistenceOutcomeUnknown {
+                unconfirmedPublications.remove(expected.sessionID)
+            }
+            throw failure
         }
     }
 

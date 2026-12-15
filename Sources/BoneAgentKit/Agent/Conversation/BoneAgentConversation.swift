@@ -17,6 +17,8 @@ public actor BoneAgentConversation {
     private var state: BoneAgentConversationState
     public private(set) var phase: BoneAgentConversationPhase = .ready
     public var revision: UInt64 { state.revision }
+    /// 恢复时与快照索引复核上下文版本，避免再次解码整份私有正文。
+    var contextRevision: UInt64 { state.contextRevision }
     public var id: UUID { state.id }
     /// 当前 Conversation 绑定的模型标识，不包含凭据或网络地址。
     public var modelID: String { state.modelID }
