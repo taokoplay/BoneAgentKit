@@ -29,13 +29,13 @@ Provider 渠道图片由 `BoneAgentKit` 内部资源 Target 管理，不作为�
 
 ## 安装
 
-`0.3.0-alpha.1` 用于 App 集成测试，不代表生产验收通过。核对标签构建与源码提交后，在 Xcode 选择 **Exact Version** 或在宿主的 `Package.swift` 中固定版本。旧版 `0.2.0-alpha.31` 不包含 `BoneAgentTools`。
+`0.3.0-alpha.2` 用于 App 集成测试，不代表生产验收通过。核对标签构建与源码提交后，在 Xcode 选择 **Exact Version** 或在宿主的 `Package.swift` 中固定版本。`0.3.0-alpha.1` 的 `BoneAgentTools` 在 Swift 6.1.2 下编译失败，旧版 `0.2.0-alpha.31` 不包含该产品。
 
 ```swift
 dependencies: [
     .package(
         url: "https://github.com/taokoplay/BoneAgentKit.git",
-        exact: "0.3.0-alpha.1"
+        exact: "0.3.0-alpha.2"
     )
 ]
 ```

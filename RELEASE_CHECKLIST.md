@@ -3,9 +3,10 @@
 ## 签发信息
 
 - 签发角色：BoneAgentKit 维护者。这一版仅用于 App 集成测试，未签发生产版本。
-- 验证提交 SHA：以 `git rev-parse '0.3.0-alpha.1^{commit}'` 解引用的提交为准，与远端标签、标签构建和下游 `Package.resolved` 核对。
+- 验证提交 SHA：以 `git rev-parse '0.3.0-alpha.2^{commit}'` 解引用的提交为准，与远端标签、标签构建和下游 `Package.resolved` 核对。
 - 本地环境：Xcode 27.1 / Apple Swift 6.4；不代表最低 Swift 5.9 工具链通过。
-- 预发布版本与标签：`0.3.0-alpha.1`，2026-12-15。生产验收项未完成前保持未勾选。
+- 预发布版本与标签：`0.3.0-alpha.2`，2026-12-15。生产验收项未完成前保持未勾选。
+- `0.3.0-alpha.1`（`e49c7b4e0`）的[标签构建](https://github.com/taokoplay/BoneAgentKit/actions/runs/49475636320)在 Swift 6.1.2 编译网页工具时失败，不推荐接入。保留原标签，修复版须重新验证标签构建和独立客户端。
 
 ## 版本列车
 

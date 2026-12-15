@@ -7,7 +7,7 @@
 | 文档 | 适用场景 |
 | --- | --- |
 | [5 分钟快速开始](GettingStarted.md) | 只链接核心库，离线执行工具并核验回执，无需建库 |
-| [Swift Package 接入](PackageIntegration.md) | 固定版本、0.2.0-alpha.31 → 0.3.0-alpha.1 迁移及历史兼容说明、选择 Product、验证依赖方向 |
+| [Swift Package 接入](PackageIntegration.md) | 固定版本、0.2.0-alpha.31 → 0.3.0-alpha.2 迁移及历史兼容说明、选择 Product、验证依赖方向 |
 | [Provider 与 Tool 扩展](ProviderIntegration.md) | 接入模型 SDK、Provider、Tool 和业务 Service |
 | [模型元数据与思考参数](ModelMetadataAndReasoning.md) | models.dev 来源边界、Host profile、思考参数映射与私有续接 |
 | [ResourceReadingDemo](../Examples/ResourceReadingDemo/README.md) | 一条命令演示预览、压缩、回读和验收；另附六场景自动核验脚本 |

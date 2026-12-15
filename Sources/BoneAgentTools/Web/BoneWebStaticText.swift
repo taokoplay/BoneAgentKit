@@ -32,9 +32,17 @@ enum BoneWebStaticText {
             if let current = blocked, current == "script" || current == "style" {
                 let closing = Array(("</" + current).utf8)
                 let end = index + closing.count
-                let matches = end < bytes.count && zip(bytes[index..<end], closing).allSatisfy { actual, expected in
-                    (65...90).contains(actual) ? actual + 32 == expected : actual == expected
-                } && (isSpace(bytes[end]) || bytes[end] == 62 || bytes[end] == 47)
+                // 先确认分隔符存在，防止截断越界或把 </scripted> 当作 </script>。
+                guard end < bytes.count, isSpace(bytes[end]) || bytes[end] == 62 || bytes[end] == 47 else {
+                    index += 1
+                    continue
+                }
+                // 逐字节折叠 ASCII 大写，避免旧编译器在组合表达式中推断多组重载。
+                let matches = closing.indices.allSatisfy { offset in
+                    let actual = bytes[index + offset]
+                    let lowercase: UInt8 = (65...90).contains(actual) ? actual + 32 : actual
+                    return lowercase == closing[offset]
+                }
                 if !matches { index += 1; continue }
             }
             if bytes[index...].starts(with: [60, 33, 45, 45]) {

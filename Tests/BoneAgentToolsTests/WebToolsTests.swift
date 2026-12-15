@@ -182,6 +182,14 @@ final class WebToolsTests: XCTestCase, @unchecked Sendable {
         XCTAssertNil(requests.first?.0.value(forHTTPHeaderField: "X-Subscription-Token"))
     }
 
+    /// 原始文本区只接受完整且忽略大小写的结束标签，伪前缀和截断标签不能泄露正文。
+    func testRawTextClosingTagBoundaries() throws {
+        XCTAssertEqual(try BoneWebStaticText.extract("A<script>x</scripted>y</ScRiPt >B").text, "A B")
+        XCTAssertEqual(try BoneWebStaticText.extract("A<style>x</style2>y</STYLE/>B").text, "A B")
+        XCTAssertEqual(try BoneWebStaticText.extract("A<script>x</script").text, "A")
+        XCTAssertEqual(try BoneWebStaticText.extract("A<style>x</st").text, "A")
+    }
+
     func testFetchUTF8TruncationAndSerializedBudget() async throws {
         let transport = WebFakeTransport { request, _ in
             webResponse(request, body: String(repeating: "文\"🙂", count: 5_000), contentType: "text/plain; charset=utf-8")
