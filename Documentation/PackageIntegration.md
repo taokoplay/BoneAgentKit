@@ -7,17 +7,17 @@ BoneAgentKit 通过独立 Git 仓库中的 Swift Package 分发。调用方应�
 ```swift
 .package(
     url: "https://github.com/taokoplay/BoneAgentKit.git",
-    exact: "0.3.0-alpha.2"
+    exact: "0.3.0-alpha.3"
 )
 ```
 
 基础调用方只需依赖 `BoneAgentKit`；本地模型基础设施和 Adapter 是独立 Product，不会因基础依赖自动启用。
 
-Git Tag 是 SwiftPM 依赖解析的版本事实源。`BoneAgentKitVersion.current` 是供日志、诊断和兼容检查使用的运行时镜像。`0.3.0-alpha.2` 仅供集成测试。核对 `Package.resolved` 中的版本和 revision 与标签指向的源码提交一致。`.package(path: "../BoneAgentKit")` 仅用于本地联调，不能证明标签可解析。
+Git Tag 是 SwiftPM 依赖解析的版本事实源。`BoneAgentKitVersion.current` 是供日志、诊断和兼容检查使用的运行时镜像。`0.3.0-alpha.3` 仅供集成测试。核对 `Package.resolved` 中的版本和 revision 与标签指向的源码提交一致。`.package(path: "../BoneAgentKit")` 仅用于本地联调，不能证明标签可解析。
 
-## 从 0.2.0-alpha.31 迁移到 0.3.0-alpha.2
+## 从 0.2.0-alpha.31 迁移到 0.3.0-alpha.3
 
-确认标签构建通过并审核提交后，再将 SwiftPM 精确版本更新为 `0.3.0-alpha.2` 并重新解析依赖。`0.3.0-alpha.1` 在 Swift 6.1.2 下编译网页工具失败，从该版本升级无需迁移数据。相比 `0.2.0-alpha.31`，本版新增可选的 `BoneAgentTools`、兼容网关模型发现和有界 Agent 观察流。普通 `BoneAgent.run` 不需要建库。使用持久化能力时，请额外检查下列迁移边界。
+确认标签构建通过并审核提交后，再将 SwiftPM 精确版本更新为 `0.3.0-alpha.3` 并重新解析依赖。`0.3.0-alpha.1` 的网页工具和 `0.3.0-alpha.2` 的严格并发测试在 Swift 6.1.2 下编译失败，从这两版升级无需迁移数据。相比 `0.2.0-alpha.31`，本版新增可选的 `BoneAgentTools`、兼容网关模型发现和有界 Agent 观察流。普通 `BoneAgent.run` 不需要建库。使用持久化能力时，请额外检查下列迁移边界。
 
 - 使用[持久文件存储](BuiltInTools.md#持久文件容量管理)的开发版宿主可读取旧存档。新导入的无 BOM UTF-8 文件可以复用原文，旧实现无法读取新布局；同目录写入方应统一升级，回滚前先核对存档兼容性。
 

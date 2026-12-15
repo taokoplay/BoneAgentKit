@@ -225,12 +225,13 @@ final class InferenceOutputValidationIntegrationTests: XCTestCase {
     func testCancellationAfterBudgetReservationDoesNotStartInferenceOrRefund() async throws {
         let meter = try Self.meter()
         let engine = BoneScriptedInferenceEngine(script: [Self.structured(#"{"items":[]}"#)])
-        let task = Task {
+        // 只跨任务传递两个 actor，避免旧编译器因动态 Self 隐式捕获 XCTestCase。
+        let task = Task { @Sendable [engine, meter] in
             try await BoneInferenceValidatedOutputProcessor<BoneInferenceResponse, [String], String>()
-                .process(Self.structured("{broken"), policy: .init(maximumCorrectionAttempts: 1),
-                    validate: { try Self.validate($0) },
+                .process(InferenceOutputValidationIntegrationTests.structured("{broken"), policy: .init(maximumCorrectionAttempts: 1),
+                    validate: { try InferenceOutputValidationIntegrationTests.validate($0) },
                     correct: { _, _, _ in
-                        try await Self.budgetedResponse(engine: engine, meter: meter) {
+                        try await InferenceOutputValidationIntegrationTests.budgetedResponse(engine: engine, meter: meter) {
                             try await meter.reserveInference(inputBytes: 1, estimatedCostMicrounits: 1, nowUptime: 0)
                             // 模拟预留成功、恢复执行时已收到取消；没有时间竞争或 sleep。
                             withUnsafeCurrentTask { $0?.cancel() }
